@@ -1,6 +1,6 @@
 /*
  * ─────────────────────────────────────────────────────────────
- *  StickS3 骰子喝酒 · v2.3
+ *  StickS3 骰子喝酒 · v3.0
  * ─────────────────────────────────────────────────────────────
  *
  *  硬件 : M5Stack StickS3 (K150)
@@ -15,7 +15,7 @@
  *    · A+B 组合键 跳过当前玩家
  *    · B键短按  切换模式 / B键长按 设置（人数、音量、音效、播报）
  *
- *  v2.3 新增 :
+ *  v3.0 新增 :
  *    · 语音播报：预录中文片段拼接（玩家/口数/酒种/特殊结果），离线即时
  *    · 设置页增加「播报」开关，音量统一控制，掉电保存
  *
@@ -42,6 +42,14 @@ static const int DIE_Y = 67;
 
 enum Mode : uint8_t { M_ROLL = 0, M_DUEL, M_CARD, M_BOARD, M_COUNT };
 static const char* MODE_NAME[M_COUNT] = { "摇骰喝酒", "比大小", "大冒险", "记分板" };
+
+// 应用（主菜单）
+enum App : uint8_t { APP_MENU = 0, APP_DICE, APP_TOOLS, APP_PLANE, APP_COUNT };
+static const char* APP_ENTRY[3] = { "骰子喝酒", "工具包", "飞机大战" };
+
+// 工具包子工具
+enum Tool : uint8_t { T_SW = 0, T_LEVEL, T_METRO, T_COUNT };
+static const char* TOOL_NAME[T_COUNT] = { "秒表", "水平仪", "节拍器" };
 
 enum Drink : uint8_t { D_WINE = 0, D_BEER, D_SHOT };
 static const char* DRINK_NAME[3] = { "红酒", "啤酒", "白酒" };
@@ -114,6 +122,32 @@ static const uint8_t N_DEF_DARE = sizeof(CARDS_DARE) / sizeof(CARDS_DARE[0]);
 /* ───────────── 状态 ───────────── */
 Preferences prefs;
 bool fsOk = false;
+
+App app = APP_DICE;         // 默认进骰子应用
+uint8_t menuSel = 0;
+App settingsReturn = APP_DICE;
+Tool tool = T_SW;
+
+// 秒表
+uint32_t swAccum = 0;
+uint32_t swStart = 0;
+bool swRunning = false;
+uint32_t swLap = 0;        // 上一圈用时
+uint32_t swLapBase = 0;    // 上一圈起点(累计)
+
+// 水平仪
+float lvBaseX = 0, lvBaseY = 0;   // 校准零点 (g)
+
+// 节拍器
+uint16_t bpm = 120;
+uint32_t lastBeatMs = 0;
+uint32_t lastTapMs = 0;
+uint8_t beatIdx = 0;
+
+// 飞机大战
+uint16_t planeHi = 0;
+bool planeQuit = false;
+bool aLongUsed = false;
 
 Mode mode = M_ROLL;
 bool rolling = false;
@@ -188,6 +222,10 @@ static void saveState() {
   prefs.putUChar("vol", volumePct);
   prefs.putUChar("snd", soundOn ? 1 : 0);
   prefs.putUChar("vc", voiceOn ? 1 : 0);
+  prefs.putUShort("bpm", bpm);
+  prefs.putUShort("phi", planeHi);
+  prefs.putUShort("lvx", (uint16_t)(int16_t)(lvBaseX * 1000));
+  prefs.putUShort("lvy", (uint16_t)(int16_t)(lvBaseY * 1000));
   prefs.putBytes("sips", sips, sizeof(sips));
   prefs.putBytes("hsip", histSips, sizeof(histSips));
   prefs.putBytes("hwho", histWho, sizeof(histWho));
@@ -206,6 +244,11 @@ static void loadState() {
   if (volumePct > 100) volumePct = 40;
   soundOn = prefs.getUChar("snd", 1) != 0;
   voiceOn = prefs.getUChar("vc", 1) != 0;
+  bpm = prefs.getUShort("bpm", 120);
+  if (bpm < 40 || bpm > 240) bpm = 120;
+  planeHi = prefs.getUShort("phi", 0);
+  lvBaseX = (int16_t)prefs.getUShort("lvx", 0) / 1000.0f;
+  lvBaseY = (int16_t)prefs.getUShort("lvy", 0) / 1000.0f;
   prefs.getBytes("hsip", histSips, sizeof(histSips));
   prefs.getBytes("hwho", histWho, sizeof(histWho));
   histCount = prefs.getUChar("hn", 0);
@@ -487,16 +530,30 @@ static void drawBattery() {
   }
 }
 
-static void drawTopBar() {
+static void drawTopBarTitle(const char* title, int dots, int active) {
   M5.Lcd.fillGradientRect(0, 0, SCR_W, 18, 0x2945, 0x0000,
                           lgfx::v1::fill_style_t::vertical_linear);
-  cnDraw(6, 1, MODE_NAME[mode], C_TEXT, false);
-  for (int i = 0; i < M_COUNT; ++i) {
-    int dx = 104 + i * 11;
-    if (i == mode) M5.Lcd.fillCircle(dx, 9, 3, C_CYAN);
-    else M5.Lcd.fillCircle(dx, 9, 2, 0x4208);
+  cnDraw(6, 1, title, C_TEXT, false);
+  if (dots > 0) {
+    int x0 = 104 - (dots - 1) * 5;
+    for (int i = 0; i < dots; ++i) {
+      int dx = x0 + i * 11;
+      if (i == active) M5.Lcd.fillCircle(dx, 9, 3, C_CYAN);
+      else M5.Lcd.fillCircle(dx, 9, 2, 0x4208);
+    }
   }
   drawBattery();
+}
+
+static void drawTopBar() { drawTopBarTitle(MODE_NAME[mode], M_COUNT, mode); }
+
+static void drawTopBarApp() {
+  switch (app) {
+    case APP_MENU:  drawTopBarTitle("应用", 0, 0); break;
+    case APP_DICE:  drawTopBar(); break;
+    case APP_TOOLS: drawTopBarTitle(TOOL_NAME[tool], T_COUNT, tool); break;
+    default: break;   // 飞机大战自绘 HUD
+  }
 }
 
 static uint8_t pageCount() { return (playerCount + 3) / 4 + 1; }  // 排行页 + 图表页
@@ -662,6 +719,7 @@ static void drawBoard() {
 }
 
 static void drawAll() {
+  M5.Lcd.setRotation(1);
   M5.Lcd.fillScreen(C_BG);
   drawTopBar();
   drawTurnLine();
@@ -672,6 +730,7 @@ static void drawAll() {
 }
 
 static void drawSettings() {
+  M5.Lcd.setRotation(1);
   M5.Lcd.fillScreen(C_BG);
   M5.Lcd.fillGradientRect(0, 0, SCR_W, 18, 0x2945, 0x0000,
                           lgfx::v1::fill_style_t::vertical_linear);
@@ -694,6 +753,7 @@ static void drawSettings() {
 }
 
 static void drawTestPage() {
+  M5.Lcd.setRotation(1);
   M5.Lcd.fillScreen(C_BG);
   cnDraw(6, 4, "玩家3 累计12口 A1B2 100%", C_TEXT, false);
   cnDraw(6, 24, "喝2口啤酒", C_TEXT, true);
@@ -703,6 +763,551 @@ static void drawTestPage() {
   drawIcon(136, 92, D_BEER);
   cnDrawRight(232, 100, "自检 OK", C_GREEN, false);
   M5.Lcd.drawRect(0, 0, SCR_W, SCR_H, C_GOLD);
+}
+
+/* ═════════════ 主菜单 ═════════════ */
+static void drawMenu() {
+  M5.Lcd.setRotation(1);
+  M5.Lcd.fillScreen(C_BG);
+  drawTopBarTitle("应用", 0, 0);
+  for (int i = 0; i < 3; ++i) {
+    int y = 30 + i * 27;
+    bool sel = (i == menuSel);
+    if (sel) M5.Lcd.fillRoundRect(8, y - 4, 224, 25, 6, C_SEL);
+    uint16_t c = (i == 0) ? C_GOLD : (i == 1) ? C_CYAN : C_RED;
+    M5.Lcd.fillRoundRect(22, y + 4, 9, 9, 2, c);
+    cnDraw(44, y, APP_ENTRY[i], sel ? C_CYAN : C_TEXT, false);
+    if (sel) cnDrawRight(216, y, "A进入", C_DIM, false);
+  }
+  cnDrawCenter(116, "B换项 长按B设置", 0x632C, false);
+}
+
+/* ═════════════ 工具包 ═════════════ */
+static uint32_t swElapsed() {
+  return swAccum + (swRunning ? millis() - swStart : 0);
+}
+
+static void drawStopwatch() {
+  M5.Lcd.fillRect(0, 18, SCR_W, SCR_H - 18, C_BG);
+  uint32_t ms = swElapsed();
+  unsigned mins = (ms / 60000) % 100;
+  unsigned secs = (ms / 1000) % 60;
+  unsigned tenth = (ms / 100) % 10;
+  char buf[20];
+  snprintf(buf, sizeof(buf), "%02u:%02u.%u", mins, secs, tenth);
+  M5.Lcd.setFont(&fonts::FreeSansBold24pt7b);
+  M5.Lcd.setTextColor(C_TEXT, C_BG);
+  int w = M5.Lcd.textWidth(buf);
+  M5.Lcd.setCursor((SCR_W - w) / 2, 30);
+  M5.Lcd.print(buf);
+
+  if (swLap) {
+    uint32_t l = swLap;
+    snprintf(buf, sizeof(buf), "圈 %02u:%02u.%u",
+             (unsigned)((l / 60000) % 100), (unsigned)((l / 1000) % 60), (unsigned)((l / 100) % 10));
+  } else {
+    snprintf(buf, sizeof(buf), "圈 --:--.-");
+  }
+  cnDrawCenter(76, buf, C_GOLD, false);
+
+  M5.Lcd.fillCircle(120, 100, 4, swRunning ? C_GREEN : 0x632C);
+  cnDrawCenter(114, swRunning ? "A暂停 长按A计次" : "A开始 长按A清零", C_DIM, false);
+}
+
+static void drawLevel() {
+  M5.Lcd.fillRect(0, 18, SCR_W, SCR_H - 18, C_BG);
+  float ax = 0, ay = 0, az = 0;
+  bool ok = M5.Imu.getAccel(&ax, &ay, &az);
+  float dx = ax - lvBaseX;
+  float dy = ay - lvBaseY;
+  int cx = 120, cy = 74, R = 32;
+  bool level = ok && (fabsf(dx) < 0.04f && fabsf(dy) < 0.04f);
+  cnDrawCenter(20, level ? "水平" : "倾斜", level ? C_GREEN : C_DIM, false);
+  cnDrawRight(230, 20, "长按A校准", 0x632C, false);
+  M5.Lcd.drawCircle(cx, cy, R, 0x39E7);
+  M5.Lcd.drawCircle(cx, cy, R * 2 / 3, 0x2945);
+  M5.Lcd.drawFastHLine(cx - R, cy, R * 2, 0x2945);
+  M5.Lcd.drawFastVLine(cx, cy - R, R * 2, 0x2945);
+  if (ok) {
+    float px = cx + dx * 70.0f;
+    float py = cy + dy * 70.0f;
+    float d = sqrtf((px - cx) * (px - cx) + (py - cy) * (py - cy));
+    if (d > R - 8) {
+      px = cx + (px - cx) * (R - 8) / d;
+      py = cy + (py - cy) * (R - 8) / d;
+    }
+    M5.Lcd.fillCircle((int)px, (int)py, 7, level ? C_GREEN : C_GOLD);
+    float gx = asinf(fmaxf(-1.0f, fminf(1.0f, dx))) * 57.2958f;
+    float gy = asinf(fmaxf(-1.0f, fminf(1.0f, dy))) * 57.2958f;
+    char b[32];
+    snprintf(b, sizeof(b), "X %.1f  Y %.1f 度", gx, gy);
+    cnDrawCenter(114, b, C_DIM, false);
+  }
+}
+
+static void drawMetronome() {
+  M5.Lcd.fillRect(0, 18, SCR_W, SCR_H - 18, C_BG);
+  char buf[8];
+  snprintf(buf, sizeof(buf), "%d", bpm);
+  cnDrawCenter(32, buf, C_GOLD, true);
+  cnDrawCenter(62, "BPM", C_DIM, false);
+  for (int i = 0; i < 4; ++i) {
+    int x = 96 + i * 16;
+    if (i == beatIdx) M5.Lcd.fillCircle(x, 88, 5, (i == 0) ? C_GOLD : C_CYAN);
+    else M5.Lcd.drawCircle(x, 88, 5, 0x4208);
+  }
+  cnDrawCenter(108, "点按A测速 长按A重置", C_DIM, false);
+}
+
+static void tapTempo() {
+  uint32_t now = millis();
+  if (lastTapMs && now - lastTapMs > 2500) lastTapMs = 0;
+  if (lastTapMs) {
+    uint32_t iv = now - lastTapMs;
+    if (iv > 120) {
+      int v = 60000 / (int)iv;
+      if (v < 40) v = 40;
+      if (v > 240) v = 240;
+      bpm = v;
+      saveState();
+      drawMetronome();
+      if (soundOn) M5.Speaker.tone(1500, 20);
+    }
+  }
+  lastTapMs = now;
+}
+
+static void metronomeTick() {
+  uint32_t interval = 60000UL / bpm;
+  if (millis() - lastBeatMs >= interval) {
+    lastBeatMs = millis();
+    bool accent = (beatIdx == 0);
+    if (soundOn) M5.Speaker.tone(accent ? 1568 : 1047, accent ? 45 : 22);
+    drawMetronome();               // 高亮当前拍
+    beatIdx = (beatIdx + 1) % 4;
+  }
+}
+
+static void drawTools() {
+  M5.Lcd.setRotation(1);
+  M5.Lcd.fillScreen(C_BG);
+  drawTopBarTitle(TOOL_NAME[tool], T_COUNT, tool);
+  if (tool == T_SW) drawStopwatch();
+  else if (tool == T_LEVEL) drawLevel();
+  else drawMetronome();
+}
+
+static void toolEnter() {
+  if (tool == T_METRO) {
+    lastBeatMs = millis();
+    beatIdx = 0;
+  }
+  drawTools();
+}
+
+/* ═════════════ 飞机大战 v2.5（竖屏体感版） ═════════════ */
+static const int PW = 135;
+static const int PH = 240;
+static const int PLAY_Y = 206;
+
+struct PBullet { float x, y; bool on; };
+struct EBullet { float x, y, vx; bool on; };
+struct PEnemy { float x, y, vy; uint8_t hp, type; uint32_t nextShot; bool on; };
+struct PPick { float x, y; uint8_t kind; bool on; };
+struct PStar { uint8_t x, y, spd; };
+
+static PBullet pbul[8];
+static EBullet ebul[8];
+static PEnemy pen[4];
+static PPick pickups[3];
+static PStar stars[24];
+
+static float planeX = PW / 2;
+static float tiltBase = 0;
+static float tiltDir = 1;
+static float tiltSmooth = 0;
+static uint8_t planeLives, planeBombs;
+static uint16_t planeScore, planeCombo;
+static uint32_t lastShotMs, lastSpawnMs, invUntil, shieldUntil, powerUntil;
+static uint32_t comboAt, bombAt;
+
+static void starsInit() {
+  for (auto& s : stars) {
+    s.x = random(0, PW);
+    s.y = random(20, PH);
+    s.spd = random(1, 3);
+  }
+}
+
+static void planeInit() {
+  planeX = PW / 2;
+  planeLives = 3;
+  planeBombs = 2;
+  planeScore = 0;
+  planeCombo = 0;
+  tiltSmooth = 0;
+  for (auto& b : pbul) b.on = false;
+  for (auto& b : ebul) b.on = false;
+  for (auto& e : pen) e.on = false;
+  for (auto& p : pickups) p.on = false;
+  starsInit();
+  lastShotMs = lastSpawnMs = millis();
+  invUntil = shieldUntil = powerUntil = 0;
+  comboAt = bombAt = 0;
+}
+
+// 竖屏校准：水平基准 + 向右倾斜方向（自动适配握持方向）
+static void planeCalibrate() {
+  M5.Lcd.setRotation(0);
+  M5.Lcd.fillScreen(C_BG);
+  M5.Lcd.fillGradientRect(0, 0, PW, 18, 0x2945, 0x0000,
+                          lgfx::v1::fill_style_t::vertical_linear);
+  cnDraw(4, 1, "飞机大战", C_TEXT, false);
+  cnDrawCenterAt(PW / 2, 56, "保持水平", C_CYAN, true);
+  cnDrawCenterAt(PW / 2, 92, "准备起飞", C_DIM, false);
+
+  float sum = 0;
+  int n = 0;
+  uint32_t t0 = millis();
+  while (millis() - t0 < 700) {
+    M5.update();
+    if (Serial.available() && Serial.read() == 'q') { planeQuit = true; return; }
+    float ax, ay, az;
+    if (M5.Imu.getAccel(&ax, &ay, &az)) { sum += ay; ++n; }
+    delay(20);
+  }
+  tiltBase = n ? sum / n : 0;
+
+  M5.Lcd.fillRect(0, 40, PW, 70, C_BG);
+  cnDrawCenterAt(PW / 2, 56, "向右倾斜", C_GOLD, true);
+  cnDrawCenterAt(PW / 2, 92, "保持一秒", C_DIM, false);
+  sum = 0;
+  n = 0;
+  t0 = millis();
+  while (millis() - t0 < 1100) {
+    M5.update();
+    if (Serial.available() && Serial.read() == 'q') { planeQuit = true; return; }
+    float ax, ay, az;
+    if (M5.Imu.getAccel(&ax, &ay, &az)) { sum += ay; ++n; }
+    delay(20);
+  }
+  float d = (n ? sum / n : 0) - tiltBase;
+  tiltDir = (d < 0 && fabsf(d) >= 0.04f) ? -1.0f : 1.0f;
+}
+
+static void drawPlaneFrame(uint32_t now) {
+  M5.Lcd.fillRect(0, 0, PW, PH, C_BG);
+
+  // 星空
+  for (auto& s : stars) {
+    M5.Lcd.drawPixel(s.x, s.y, (s.spd == 1) ? 0x39E7 : 0x6B4D);
+    s.y += s.spd;
+    if (s.y > PH) { s.y = 20; s.x = random(0, PW); s.spd = random(1, 3); }
+  }
+
+  // HUD
+  M5.Lcd.fillRect(0, 0, PW, 18, 0x0841);
+  char b[24];
+  snprintf(b, sizeof(b), "分数 %u", planeScore);
+  cnDraw(4, 1, b, C_TEXT, false);
+  for (int i = 0; i < planeLives; ++i) {
+    int x = 126 - i * 12;
+    M5.Lcd.fillTriangle(x, 5, x + 8, 9, x, 13, C_CYAN);
+  }
+  if (planeCombo >= 2 && now - comboAt < 2500) {
+    snprintf(b, sizeof(b), "连击 %u", planeCombo);
+    cnDrawCenterAt(PW / 2, 20, b, C_GOLD, false);
+  }
+  for (int i = 0; i < planeBombs; ++i)
+    M5.Lcd.fillCircle(9 + i * 9, 232, 3, 0xFFE0);
+
+  // 道具
+  for (auto& p : pickups) if (p.on) {
+    uint16_t c = (p.kind == 0) ? C_CYAN : (p.kind == 1) ? C_GREEN : C_GOLD;
+    M5.Lcd.fillRoundRect((int)p.x - 6, (int)p.y - 6, 12, 12, 3, c);
+    const char* t = (p.kind == 0) ? "P" : (p.kind == 1) ? "S" : "H";
+    int tw = cnTextWidth(t, false);
+    cnDraw((int)p.x - tw / 2, (int)p.y - 8, t, C_BG, false);
+  }
+
+  // 子弹
+  for (auto& bl : pbul) if (bl.on)
+    M5.Lcd.fillRect((int)bl.x - 1, (int)bl.y, 3, 7, 0xFFE0);
+  for (auto& eb : ebul) if (eb.on)
+    M5.Lcd.fillRect((int)eb.x - 2, (int)eb.y, 4, 7, 0xF800);
+
+  // 敌机
+  for (auto& e : pen) if (e.on) {
+    if (e.type == 0) {
+      M5.Lcd.fillTriangle((int)e.x, (int)e.y + 9, (int)e.x - 6, (int)e.y,
+                          (int)e.x + 6, (int)e.y, C_RED);
+    } else {
+      M5.Lcd.fillTriangle((int)e.x, (int)e.y + 11, (int)e.x - 9, (int)e.y,
+                          (int)e.x + 9, (int)e.y, 0xB81F);
+      for (int i = 0; i < e.hp && i < 3; ++i)
+        M5.Lcd.fillRect((int)e.x - 5 + i * 5, (int)e.y - 4, 4, 2, C_GOLD);
+    }
+  }
+
+  // 玩家
+  bool inv = (now < invUntil);
+  uint16_t pc = (inv && ((now / 100) & 1)) ? 0x7BEF : C_CYAN;
+  M5.Lcd.fillTriangle((int)planeX, PLAY_Y - 12, (int)planeX - 9, PLAY_Y + 2,
+                      (int)planeX + 9, PLAY_Y + 2, pc);
+  M5.Lcd.fillRect((int)planeX - 2, PLAY_Y + 2, 4, 6, C_DIM);
+  if (now < shieldUntil)
+    M5.Lcd.drawCircle((int)planeX, PLAY_Y - 3, 14, C_GREEN);
+}
+
+static void drawPlaneOver() {
+  M5.Lcd.setRotation(0);
+  M5.Lcd.fillScreen(C_BG);
+  M5.Lcd.fillGradientRect(0, 0, PW, 18, 0x2945, 0x0000,
+                          lgfx::v1::fill_style_t::vertical_linear);
+  cnDraw(4, 1, "飞机大战", C_TEXT, false);
+  cnDrawCenterAt(PW / 2, 40, "游戏结束", C_GOLD, true);
+  char b[40];
+  snprintf(b, sizeof(b), "得分 %u 最高 %u", planeScore, planeHi);
+  cnDrawCenterAt(PW / 2, 76, b, C_TEXT, false);
+  cnDrawCenterAt(PW / 2, 104, "倾斜控制 A炸弹", C_DIM, false);
+  cnDrawCenterAt(PW / 2, 136, "按A重开", C_TEXT, false);
+  cnDrawCenterAt(PW / 2, 156, "长按B菜单", C_DIM, false);
+  M5.Lcd.fillTriangle(PW / 2, 190, PW / 2 - 10, 206, PW / 2 + 10, 206, C_CYAN);
+  M5.Lcd.fillRect(PW / 2 - 2, 206, 4, 8, C_DIM);
+}
+
+static void planeBomb(uint32_t now) {
+  if (planeBombs == 0 || now - bombAt < 1200) return;
+  bombAt = now;
+  --planeBombs;
+  for (auto& e : pen) if (e.on) {
+    planeScore += (e.type ? 3 : 1);
+    e.on = false;
+  }
+  for (auto& eb : ebul) eb.on = false;
+  if (soundOn) {
+    M5.Speaker.tone(150, 300);
+    delay(120);
+    M5.Speaker.tone(90, 300);
+  }
+  M5.Lcd.drawRect(0, 0, PW, PH, C_GOLD);
+}
+
+static void runPlaneGame() {
+  planeQuit = false;
+  planeCalibrate();
+  if (planeQuit) return;
+  planeInit();
+
+  uint32_t bothSince = 0;
+  while (true) {
+    M5.update();
+    uint32_t now = millis();
+
+    // A+B 按住 0.8s 退出（游戏中唯一退出口）
+    if (M5.BtnA.isPressed() && M5.BtnB.isPressed()) {
+      if (!bothSince) bothSince = now;
+      else if (now - bothSince > 800) { planeQuit = true; break; }
+    } else {
+      bothSince = 0;
+    }
+    if (Serial.available() && Serial.read() == 'q') { planeQuit = true; break; }
+
+    // 竖屏体感：左右倾斜对应 IMU Y 轴（低通平滑）
+    float ax, ay, az;
+    if (M5.Imu.getAccel(&ax, &ay, &az)) {
+      float off = (ay - tiltBase) * tiltDir;
+      if (off > 0.5f) off = 0.5f;
+      if (off < -0.5f) off = -0.5f;
+      tiltSmooth = tiltSmooth * 0.75f + off * 0.25f;
+    }
+    float target = PW / 2 + tiltSmooth * 110.0f;
+    planeX += (target - planeX) * 0.25f;
+    if (planeX < 10) planeX = 10;
+    if (planeX > PW - 10) planeX = PW - 10;
+
+    // 甩动机身 = 炸弹
+    float gx, gy, gz;
+    if (M5.Imu.getGyro(&gx, &gy, &gz)) {
+      float gm = sqrtf(gx * gx + gy * gy + gz * gz);
+      if (gm > 280.0f) planeBomb(now);
+    }
+    if (M5.BtnA.wasPressed()) planeBomb(now);
+
+    // 自动开火（三向火力 8 秒）
+    if (now - lastShotMs >= 190) {
+      lastShotMs = now;
+      bool power = now < powerUntil;
+      for (auto& bl : pbul) if (!bl.on) {
+        bl.on = true;
+        bl.x = planeX;
+        bl.y = PLAY_Y - 16;
+        if (power) break;
+      }
+      if (power) {
+        int n2 = 0;
+        float offs[2] = { -9.0f, 9.0f };
+        for (auto& bl : pbul) if (!bl.on) {
+          bl.on = true;
+          bl.x = planeX + offs[n2++];
+          bl.y = PLAY_Y - 12;
+          if (n2 >= 2) break;
+        }
+      }
+      if (soundOn) M5.Speaker.tone(1900, 8);
+    }
+    for (auto& bl : pbul) if (bl.on) { bl.y -= 7.5f; if (bl.y < 14) bl.on = false; }
+
+    // 刷敌机（难度随分数提升）
+    uint32_t interval = (planeScore * 8 < 520) ? (900 - planeScore * 8) : 380;
+    if (now - lastSpawnMs >= interval + (uint32_t)random(0, 220)) {
+      lastSpawnMs = now;
+      for (auto& e : pen) if (!e.on) {
+        e.on = true;
+        e.type = (planeScore >= 12 && random(100) < 28) ? 1 : 0;
+        e.hp = e.type ? 3 : 1;
+        e.x = random(12, PW - 12);
+        e.y = 20;
+        e.vy = random(50, 95) / 100.0f + planeScore * 0.0025f;
+        e.nextShot = now + random(900, 2200);
+        break;
+      }
+    }
+
+    // 敌机移动 / 碰撞 / 开火
+    for (auto& e : pen) if (e.on) {
+      e.y += e.vy;
+      if (e.y > PH + 8) { e.on = false; continue; }
+
+      for (auto& bl : pbul) if (bl.on && fabsf(bl.x - e.x) < 10 && fabsf(bl.y - e.y) < 11) {
+        bl.on = false;
+        if (e.hp > 0) --e.hp;
+        if (e.hp == 0) {
+          e.on = false;
+          ++planeCombo;
+          comboAt = now;
+          uint16_t mult = 1 + (planeCombo / 4 > 4 ? 4 : planeCombo / 4);
+          planeScore += (e.type ? 3 : 1) * mult;
+          if (random(100) < 20) {
+            for (auto& p : pickups) if (!p.on) {
+              p.on = true;
+              p.x = e.x;
+              p.y = e.y;
+              p.kind = random(3);
+              break;
+            }
+          }
+          if (soundOn) M5.Speaker.tone(1250, 20);
+        }
+        break;
+      }
+      if (!e.on) continue;
+
+      if (e.type == 1 && now > e.nextShot && now > 4000) {
+        e.nextShot = now + random(1400, 2600);
+        for (auto& eb : ebul) if (!eb.on) {
+          eb.on = true;
+          eb.x = e.x;
+          eb.y = e.y + 10;
+          eb.vx = (planeX - e.x) * 0.012f;
+          break;
+        }
+      }
+
+      if (now > invUntil && fabsf(planeX - e.x) < 14 && fabsf((float)PLAY_Y - e.y) < 10) {
+        e.on = false;
+        if (now < shieldUntil) {
+          shieldUntil = 0;
+          if (soundOn) M5.Speaker.tone(800, 60);
+        } else {
+          if (planeLives) --planeLives;
+          planeCombo = 0;
+          invUntil = now + 1500;
+          if (soundOn) M5.Speaker.tone(200, 220);
+        }
+        if (planeLives == 0) break;
+      }
+    }
+
+    // 敌弹移动 / 命中
+    for (auto& eb : ebul) if (eb.on) {
+      eb.y += 2.6f;
+      eb.x += eb.vx;
+      if (eb.y > PH + 6 || eb.x < 0 || eb.x > PW) { eb.on = false; continue; }
+      if (now > invUntil && fabsf(planeX - eb.x) < 9 && fabsf((float)PLAY_Y - eb.y) < 10) {
+        eb.on = false;
+        if (now < shieldUntil) {
+          shieldUntil = 0;
+          if (soundOn) M5.Speaker.tone(800, 60);
+        } else {
+          if (planeLives) --planeLives;
+          planeCombo = 0;
+          invUntil = now + 1500;
+          if (soundOn) M5.Speaker.tone(200, 220);
+        }
+      }
+    }
+
+    // 道具拾取
+    for (auto& p : pickups) if (p.on) {
+      p.y += 1.2f;
+      if (p.y > PH + 8) { p.on = false; continue; }
+      if (fabsf(planeX - p.x) < 14 && fabsf((float)PLAY_Y + 2 - p.y) < 12) {
+        p.on = false;
+        if (p.kind == 0) powerUntil = now + 8000;
+        else if (p.kind == 1) shieldUntil = now + 5000;
+        else if (planeLives < 3) ++planeLives;
+        else planeScore += 5;
+        if (soundOn) { M5.Speaker.tone(1568, 50); delay(60); M5.Speaker.tone(2093, 70); }
+      }
+    }
+
+    drawPlaneFrame(now);
+    if (planeLives == 0) break;
+    delay(22);
+  }
+
+  if (!planeQuit) {
+    if (planeScore > planeHi) {
+      planeHi = planeScore;
+      saveState();
+    }
+    if (soundOn) {
+      M5.Speaker.tone(440, 150); delay(170);
+      M5.Speaker.tone(330, 150); delay(170);
+      M5.Speaker.tone(220, 260);
+    }
+    drawPlaneOver();
+  }
+}
+
+static void drawApp() {
+  if (settingsOpen) { drawSettings(); return; }
+  switch (app) {
+    case APP_MENU:  drawMenu(); break;
+    case APP_DICE:  drawAll(); break;
+    case APP_TOOLS: drawTools(); break;
+    case APP_PLANE: drawPlaneOver(); break;
+  }
+}
+
+static void enterApp(uint8_t idx) {
+  if (idx == 0) {
+    app = APP_DICE;
+    drawAll();
+  } else if (idx == 1) {
+    app = APP_TOOLS;
+    toolEnter();
+  } else {
+    app = APP_PLANE;
+    runPlaneGame();
+    if (planeQuit) {
+      app = APP_MENU;
+      menuSel = 2;
+      drawMenu();
+    }
+  }
+  Serial.printf("[dice] app=%d\n", (int)app);
 }
 
 /* ═════════════ 题库 SPIFFS ═════════════ */
@@ -1133,14 +1738,16 @@ static void clearStats() {
   histCount = histHead = 0;
   saveState();
   sfxLucky();
-  drawAll();
+  drawApp();
   Serial.println("[dice] stats cleared");
 }
 
 static void printState() {
-  Serial.printf("[dice] state mode=%d players=%d cur=%d vol=%d snd=%d vc=%d page=%d hist=%d sips=[",
+  Serial.printf("[dice] state mode=%d players=%d cur=%d vol=%d snd=%d vc=%d page=%d "
+                "hist=%d app=%d menu=%d tool=%d bpm=%d sw=%lu hi=%u sips=[",
                 (int)mode, playerCount, curPlayer, volumePct, soundOn ? 1 : 0,
-                voiceOn ? 1 : 0, boardPage, histCount);
+                voiceOn ? 1 : 0, boardPage, histCount, (int)app, menuSel,
+                (int)tool, bpm, (unsigned long)swElapsed(), planeHi);
   for (int i = 0; i < playerCount; ++i)
     Serial.printf("%d%s", sips[i], i + 1 < playerCount ? "," : "");
   Serial.println("]");
@@ -1150,20 +1757,36 @@ static void handleSerial() {
   if (!Serial.available()) return;
   int c = Serial.read();
   if (c == 'C') { receiveCards(); return; }
-  if (c == 'r' && mode != M_BOARD && !rolling && !settingsOpen) doRoll();
-  else if (c == 'b' && !rolling) {
+
+  if (c == 'r' && app == APP_DICE && mode != M_BOARD && !rolling && !settingsOpen) {
+    doRoll();
+  } else if (c == 'b' && !rolling) {
     if (settingsOpen) {
       settingsOpen = false;
-      drawAll();
-    } else {
+      app = settingsReturn;
+      drawApp();
+    } else if (app == APP_MENU) {
+      menuSel = (menuSel + 1) % 3;
+      drawMenu();
+      Serial.printf("[dice] menu=%d\n", menuSel);
+    } else if (app == APP_DICE) {
       nextMode();
+    } else if (app == APP_TOOLS) {
+      tool = (Tool)((tool + 1) % T_COUNT);
+      toolEnter();
+      Serial.printf("[dice] tool=%d\n", (int)tool);
+    } else {
+      app = APP_MENU;
+      menuSel = 2;
+      drawMenu();
+      Serial.println("[dice] app=0");
     }
   } else if (c >= '1' && c <= '8' && !settingsOpen) {
     playerCount = c - '0';
     if (playerCount < 2) playerCount = 2;
     if (curPlayer >= playerCount) curPlayer = 0;
     saveState();
-    drawAll();
+    if (app == APP_DICE) drawAll();
     Serial.printf("[dice] players=%d\n", playerCount);
   } else if (c == 'c') {
     clearStats();
@@ -1173,14 +1796,60 @@ static void handleSerial() {
     Serial.println("[dice] testpage");
     drawTestPage();
     delay(4000);
-    drawAll();
+    drawApp();
   } else if (c == 's' && !rolling) {
-    settingsOpen = !settingsOpen;
+    if (settingsOpen) {
+      settingsOpen = false;
+      app = settingsReturn;
+    } else {
+      settingsReturn = app;
+      settingsOpen = true;
+    }
     if (settingsOpen) drawSettings();
-    else drawAll();
+    else drawApp();
     Serial.printf("[dice] settings=%d\n", settingsOpen ? 1 : 0);
-  } else if (c == 'k' && mode != M_BOARD && !rolling && !settingsOpen) {
+  } else if (c == 'k' && app == APP_DICE && mode != M_BOARD && !rolling && !settingsOpen) {
     skipPlayer();
+  } else if (c == 'm' && !rolling) {
+    settingsOpen = false;
+    app = APP_MENU;
+    drawMenu();
+    Serial.println("[dice] app=0");
+  } else if (c == 'n' && !rolling && app == APP_MENU) {
+    menuSel = (menuSel + 1) % 3;
+    drawMenu();
+    Serial.printf("[dice] menu=%d\n", menuSel);
+  } else if (c == 'e' && !rolling && app == APP_MENU) {
+    enterApp(menuSel);
+  } else if (c == 'd' && !rolling) {
+    settingsOpen = false;
+    app = APP_DICE;
+    drawAll();
+    Serial.println("[dice] app=1");
+  } else if (c == 't' && !rolling && app == APP_TOOLS) {
+    tool = (Tool)((tool + 1) % T_COUNT);
+    toolEnter();
+    Serial.printf("[dice] tool=%d\n", (int)tool);
+  } else if (c == 'w' && !rolling && app == APP_TOOLS && tool == T_SW) {
+    if (swRunning) { swAccum += millis() - swStart; swRunning = false; }
+    else { swStart = millis(); swRunning = true; }
+    drawStopwatch();
+    Serial.printf("[dice] sw=%d ms=%lu\n", swRunning ? 1 : 0, (unsigned long)swElapsed());
+  } else if (c == 'W' && app == APP_TOOLS && tool == T_SW) {
+    swAccum = 0;
+    swRunning = false;
+    drawStopwatch();
+    Serial.println("[dice] sw=0 ms=0");
+  } else if (c == 'u' && !rolling && app == APP_TOOLS && tool == T_METRO) {
+    bpm = (bpm >= 240) ? 40 : bpm + 5;
+    saveState();
+    drawMetronome();
+    Serial.printf("[dice] bpm=%d\n", bpm);
+  } else if (c == 'U') {
+    bpm = 120;
+    saveState();
+    if (app == APP_TOOLS && tool == T_METRO) drawMetronome();
+    Serial.printf("[dice] bpm=%d\n", bpm);
   } else if (c == '+') {
     volumePct = min(100, volumePct + 20);
     applyVolume();
@@ -1201,12 +1870,17 @@ static void handleSerial() {
     if (!voiceOn) M5.Speaker.stop();
     saveState();
     Serial.printf("[dice] vc=%d\n", voiceOn ? 1 : 0);
-  } else if (c == 'f' && mode == M_BOARD && !rolling) {
+  } else if (c == 'f' && app == APP_DICE && mode == M_BOARD && !rolling) {
     boardPage = (boardPage + 1) % pageCount();
     drawAll();
     Serial.printf("[dice] page=%d\n", boardPage);
   } else if (c == 'j' && !rolling) {
     shakeSelfTest();
+  } else if (c == 'i') {
+    float ax, ay, az, gx, gy, gz;
+    M5.Imu.getAccel(&ax, &ay, &az);
+    M5.Imu.getGyro(&gx, &gy, &gz);
+    Serial.printf("[dice] imu a=%.2f,%.2f,%.2f g=%.0f,%.0f,%.0f\n", ax, ay, az, gx, gy, gz);
   }
 }
 
@@ -1216,7 +1890,7 @@ static void splash() {
   drawDie(96, 66, 36, random(1, 7), C_DIEB);
   drawDie(144, 66, 36, random(1, 7), C_DIEB);
   cnDrawCenter(96, "摇一摇开桌", C_DIM, false);
-  cnDrawCenter(114, "长按B设置", 0x632C, false);
+  cnDrawCenter(114, "长按B菜单", 0x632C, false);
   delay(300);
   if (soundOn) {
     M5.Speaker.tone(659, 70); delay(90);
@@ -1245,7 +1919,7 @@ void setup() {
   loadState();
   applyVolume();
 
-  Serial.printf("[dice] boot ok v2.3 board=%d players=%d cur=%d vol=%d snd=%d vc=%d\n",
+  Serial.printf("[dice] boot ok v3.0 board=%d players=%d cur=%d vol=%d snd=%d vc=%d\n",
                 (int)M5.getBoard(), playerCount, curPlayer, volumePct,
                 soundOn ? 1 : 0, voiceOn ? 1 : 0);
 
@@ -1271,16 +1945,16 @@ void loop() {
   static uint32_t lastBeat = 0;
   if (millis() - lastBeat > 5000) {
     lastBeat = millis();
-    Serial.printf("[dice] alive mode=%d p=%d\n", (int)mode, curPlayer + 1);
+    Serial.printf("[dice] alive app=%d mode=%d p=%d\n", (int)app, (int)mode, curPlayer + 1);
   }
 
   static uint32_t lastBatt = 0;
-  if (!rolling && !settingsOpen && millis() - lastBatt > 15000) {
+  if (!rolling && !settingsOpen && app != APP_PLANE && millis() - lastBatt > 15000) {
     lastBatt = millis();
     int b = M5.Power.getBatteryLevel();
     if (b >= 0 && b != battery) {
       battery = b;
-      drawTopBar();
+      drawTopBarApp();
     }
   }
 
@@ -1290,14 +1964,25 @@ void loop() {
     return;
   }
 
-  // B 键: 短按(设置内=换项, 设置外=切模式) / 长按(开关设置)
+  // 长按 B: 设置页内=返回 / 菜单=进设置 / 应用内=回菜单
   if (!rolling) {
     if (M5.BtnB.pressedFor(700) && !bLongUsed && !comboUsed) {
       bLongUsed = true;
-      settingsOpen = !settingsOpen;
       sfxClick();
-      if (settingsOpen) drawSettings();
-      else drawAll();
+      if (settingsOpen) {
+        settingsOpen = false;
+        app = settingsReturn;
+        drawApp();
+      } else if (app == APP_MENU) {
+        settingsOpen = true;
+        settingsReturn = APP_MENU;
+        drawSettings();
+      } else {
+        App prev = app;
+        app = APP_MENU;
+        menuSel = (prev == APP_DICE) ? 0 : (prev == APP_TOOLS ? 1 : 2);
+        drawMenu();
+      }
     }
     if (M5.BtnB.wasReleased()) {
       if (!bLongUsed) {
@@ -1305,8 +1990,20 @@ void loop() {
           settingsItem = (settingsItem + 1) % 4;
           sfxClick();
           drawSettings();
-        } else if (!comboUsed) {
-          nextMode();
+        } else if (app == APP_MENU) {
+          menuSel = (menuSel + 1) % 3;
+          sfxClick();
+          drawMenu();
+        } else if (app == APP_DICE) {
+          if (!comboUsed) nextMode();
+        } else if (app == APP_TOOLS) {
+          tool = (Tool)((tool + 1) % T_COUNT);
+          sfxClick();
+          toolEnter();
+        } else {
+          app = APP_MENU;
+          menuSel = 2;
+          drawMenu();
         }
       }
       bLongUsed = false;
@@ -1337,34 +2034,112 @@ void loop() {
     return;
   }
 
+  // 工具运行态刷新
+  if (!rolling && app == APP_TOOLS) {
+    static uint32_t lastToolDraw = 0;
+    if (tool == T_SW && swRunning && millis() - lastToolDraw > 100) {
+      lastToolDraw = millis();
+      drawStopwatch();
+    } else if (tool == T_LEVEL && millis() - lastToolDraw > 60) {
+      lastToolDraw = millis();
+      drawLevel();
+    } else if (tool == T_METRO) {
+      metronomeTick();
+    }
+  }
+
   if (!rolling) {
-    if (mode == M_BOARD) {
-      if (M5.BtnA.pressedFor(1500)) {
-        clearStats();
-      } else if (M5.BtnA.wasPressed()) {
-        boardPage = (boardPage + 1) % pageCount();
+    if (app == APP_MENU) {
+      if (M5.BtnA.wasPressed()) {
         sfxClick();
-        drawAll();
+        enterApp(menuSel);
       }
-    } else {
-      bool both = M5.BtnA.isPressed() && M5.BtnB.isPressed();
-      if (both && !comboUsed) {
-        comboUsed = true;
-        skipPlayer();
-      } else {
-        if (M5.BtnA.wasPressed() || shakeDetect()) {
-          aPending = true;
-          aPendingAt = millis();
+    } else if (app == APP_DICE) {
+      if (mode == M_BOARD) {
+        if (M5.BtnA.pressedFor(1500)) {
+          clearStats();
+        } else if (M5.BtnA.wasPressed()) {
+          boardPage = (boardPage + 1) % pageCount();
+          sfxClick();
+          drawAll();
         }
-        if (aPending && millis() - aPendingAt > 130) {
-          aPending = false;
-          doRoll();
+      } else {
+        bool both = M5.BtnA.isPressed() && M5.BtnB.isPressed();
+        if (both && !comboUsed) {
+          comboUsed = true;
+          skipPlayer();
+        } else {
+          if (M5.BtnA.wasPressed() || shakeDetect()) {
+            aPending = true;
+            aPendingAt = millis();
+          }
+          if (aPending && millis() - aPendingAt > 130) {
+            aPending = false;
+            doRoll();
+          }
+        }
+      }
+    } else if (app == APP_TOOLS) {
+      if (tool == T_SW) {
+        if (M5.BtnA.pressedFor(800) && !aLongUsed) {
+          aLongUsed = true;
+          if (swRunning) {          // 计次
+            uint32_t el = swElapsed();
+            swLap = el - swLapBase;
+            swLapBase = el;
+          } else {                  // 清零
+            swRunning = false;
+            swAccum = 0;
+            swLap = 0;
+            swLapBase = 0;
+          }
+          sfxClick();
+          drawStopwatch();
+        } else if (M5.BtnA.wasReleased()) {
+          if (!aLongUsed) {
+            if (swRunning) { swAccum += millis() - swStart; swRunning = false; }
+            else { swStart = millis(); swRunning = true; }
+            sfxClick();
+            drawStopwatch();
+          }
+        }
+      } else if (tool == T_LEVEL) {
+        if (M5.BtnA.pressedFor(800) && !aLongUsed) {
+          aLongUsed = true;
+          float ax, ay, az;
+          if (M5.Imu.getAccel(&ax, &ay, &az)) {
+            lvBaseX = ax;
+            lvBaseY = ay;
+            saveState();
+          }
+          sfxClick();
+          drawLevel();
+        }
+      } else if (tool == T_METRO) {
+        if (M5.BtnA.pressedFor(800) && !aLongUsed) {
+          aLongUsed = true;
+          bpm = 120;
+          saveState();
+          sfxClick();
+          drawMetronome();
+        } else if (M5.BtnA.wasPressed()) {
+          tapTempo();
+        }
+      }
+    } else if (app == APP_PLANE) {
+      if (M5.BtnA.wasPressed()) {
+        runPlaneGame();
+        if (planeQuit) {
+          app = APP_MENU;
+          menuSel = 2;
+          drawMenu();
         }
       }
     }
   }
 
   if (!M5.BtnA.isPressed() && !M5.BtnB.isPressed()) comboUsed = false;
+  if (!M5.BtnA.isPressed()) aLongUsed = false;
 
   delay(10);
 }

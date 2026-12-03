@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""设备回归测试 v2.3 (烧录后跑): python3 tools/test_device.py [port]
+"""设备回归测试 v3.0 (烧录后跑): python3 tools/test_device.py [port]
 
 覆盖:
   1. 开机 & 板卡识别 & 题库加载
@@ -16,7 +16,11 @@
 """
 import serial, time, re, sys, os
 
-PORT = sys.argv[1] if len(sys.argv) > 1 else "/dev/cu.usbmodem101"
+PORT = sys.argv[1] if len(sys.argv) > 1 else None
+if not PORT:
+    import glob
+    ports = sorted(glob.glob("/dev/cu.usbmodem*"))
+    PORT = ports[0] if ports else "/dev/cu.usbmodem101"
 BAUD = 115200
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..")
@@ -78,13 +82,16 @@ class Dev:
     def state(self):
         self.send("p")
         m = self.expect(r"state mode=(\d+) players=(\d+) cur=(\d+) vol=(\d+) snd=([01]) "
-                        r"vc=([01]) page=(\d+) hist=(\d+) sips=\[([\d,]*)\]")
-        sips = [int(x) for x in m.group(9).split(",") if x != ""]
+                        r"vc=([01]) page=(\d+) hist=(\d+) app=(\d+) menu=(\d+) tool=(\d+) "
+                        r"bpm=(\d+) sw=(\d+) hi=(\d+) sips=\[([\d,]*)\]")
+        sips = [int(x) for x in m.group(15).split(",") if x != ""]
         return {"mode": int(m.group(1)), "players": int(m.group(2)),
                 "cur": int(m.group(3)), "vol": int(m.group(4)),
                 "snd": int(m.group(5)), "vc": int(m.group(6)),
                 "page": int(m.group(7)), "hist": int(m.group(8)),
-                "sips": sips}
+                "app": int(m.group(9)), "menu": int(m.group(10)),
+                "tool": int(m.group(11)), "bpm": int(m.group(12)),
+                "sw": int(m.group(13)), "hi": int(m.group(14)), "sips": sips}
 
     def roll(self):
         self.send("r")
@@ -136,7 +143,7 @@ def main():
     for attempt in range(3):
         dev.reset()
         try:
-            dev.expect(r"boot ok v2\.3 board=26 players=(\d+) cur=(\d+) vol=(\d+) snd=([01])", 12)
+            dev.expect(r"boot ok v3\.0 board=26 players=(\d+) cur=(\d+) vol=(\d+) snd=([01])", 12)
             m2 = dev.expect(r"spiffs=(\d) cards=(\d+)/(\d+)", 25)
             booted = True
             break
@@ -144,7 +151,7 @@ def main():
             print("  (boot retry %d)" % (attempt + 1))
             time.sleep(0.6)
     check(booted and m2 and m2.group(1) == "1" and (int(m2.group(2)) + int(m2.group(3))) > 0,
-          "boot v2.3, board=26, spiffs ok, cards=%s/%s"
+          "boot v3.0, board=26, spiffs ok, cards=%s/%s"
           % (m2.group(2) if m2 else "?", m2.group(3) if m2 else "?"))
     time.sleep(2.6)
 
@@ -154,6 +161,57 @@ def main():
     st = dev.state()
     check(st["mode"] == 0 and st["players"] == 4 and st["cur"] == 0 and st["hist"] == 0
           and all(v == 0 for v in st["sips"]), "初始状态: mode0/4人/清零/历史空")
+
+    # 2b. 主菜单 + 工具包（秒表/水平仪/节拍器）
+    dev.send("m")
+    st = dev.state()
+    check(st["app"] == 0, "进入主菜单 app=0")
+    dev.send("n")
+    st = dev.state()
+    check(st["menu"] == 1, "菜单选择: 工具包")
+    dev.send("e")
+    st = dev.state()
+    check(st["app"] == 2 and st["tool"] == 0, "进入工具包 (秒表)")
+    dev.send("w")
+    time.sleep(1.3)
+    st = dev.state()
+    check(st["sw"] >= 1000, "秒表计时 %dms" % st["sw"])
+    sw_val = st["sw"]
+    dev.send("w")
+    st = dev.state()
+    check(st["sw"] >= 1000, "秒表暂停保持 %dms" % st["sw"])
+    dev.send("W")
+    st = dev.state()
+    check(st["sw"] == 0, "秒表清零")
+    dev.send("t")
+    dev.send("t")
+    st = dev.state()
+    check(st["tool"] == 2, "切到节拍器")
+    b0 = st["bpm"]
+    dev.send("u")
+    m = dev.expect(r"bpm=(\d+)")
+    b1 = int(m.group(1))
+    check(b1 == (40 if b0 >= 240 else b0 + 5), "节拍器 BPM %d -> %d" % (b0, b1))
+    dev.send("d")
+    st = dev.state()
+    check(st["app"] == 1, "返回骰子应用")
+
+    # 2c. 飞机大战冒烟测试: 启动 -> 串口 q 退出
+    dev.send("m")
+    st = dev.state()
+    presses = (2 - st["menu"]) % 3
+    for _ in range(presses):
+        dev.send("n")
+    st = dev.state()
+    check(st["menu"] == 2, "菜单选择: 飞机大战")
+    dev.send("e")          # 启动游戏（竖屏校准 -> 游戏循环）
+    time.sleep(1.5)
+    dev.send("q")          # 退出游戏
+    m = dev.expect(r"app=(\d+)", 10)
+    check(int(m.group(1)) == 0, "飞机大战启动/退出正常")
+    dev.send("d")
+    st = dev.state()
+    check(st["app"] == 1, "回到骰子应用")
 
     # 3. 摇骰 ×4
     n = 4
@@ -307,7 +365,7 @@ def main():
     dev.expect(r"players=3")
     snap = dev.state()
     dev.reset()
-    dev.expect(r"boot ok v2\.3 board=26", 12)
+    dev.expect(r"boot ok v3\.0 board=26", 12)
     time.sleep(2.6)
     st = dev.state()
     check(st["players"] == snap["players"] and st["cur"] == snap["cur"]
@@ -344,10 +402,14 @@ def main():
     if st["vc"] != 1:
         dev.send("q")
         dev.expect(r"vc=1")
+    dev.send("U")
+    dev.expect(r"bpm=120")
+    dev.send("d")
     st = dev.state()
     check(st["mode"] == 0 and st["players"] == 4 and st["cur"] == 0
           and all(v == 0 for v in st["sips"]) and st["hist"] == 0
-          and st["vol"] == 40 and st["snd"] == 1 and st["vc"] == 1, "恢复默认状态")
+          and st["vol"] == 40 and st["snd"] == 1 and st["vc"] == 1
+          and st["app"] == 1 and st["bpm"] == 120, "恢复默认状态")
 
     dev.close()
     print("\n%s" % ("✅ 全部通过 (%d checks)" % passes if fails == 0

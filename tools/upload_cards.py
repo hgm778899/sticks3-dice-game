@@ -14,7 +14,11 @@ import serial, sys, time, os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "..", "cards.txt")
-PORT = sys.argv[2] if len(sys.argv) > 2 else "/dev/cu.usbmodem101"
+PORT = sys.argv[2] if len(sys.argv) > 2 else None
+if not PORT:
+    import glob
+    ports = sorted(glob.glob("/dev/cu.usbmodem*"))
+    PORT = ports[0] if ports else "/dev/cu.usbmodem101"
 
 lines = []
 for raw in open(path, encoding="utf-8"):
