@@ -1,18 +1,22 @@
-# 🤖 JARVIS · StickS3 聚会小游戏 v3.3
+# 🤖 JARVIS · StickS3 聚会小游戏 v3.4
 
 M5Stack **StickS3 (K150)** 上的多功能聚会盒子：骰子喝酒、体感飞机大战、工具包、**语音控制 opencode**。
 
-> ✅ v3.3 已烧录，回归测试 42 项全过。
+> ✅ v3.4 已烧录，回归测试 42 项全过。
 
 ---
 
-## 🆕 v3.3 新增
+## 🆕 v3.4 新增
 
-- 🎬 **JARVIS 开机动画（竖屏）**：像素字逐个点亮 + 扫描线 + SYSTEM ONLINE
-- 📱 **主菜单改竖屏像素风**：JARVIS 像素标题、四宫格像素边框列表、选中橙色描边 + 箭头
-- ⚙️ **设置移入飞机大战**：主菜单不再放设置；飞机大战暂停 → **长按 A** 打开设置
-- 🎙 **新应用「语音输入」**：按住 A 说话 → 通过 USB 发到电脑 → whisper 转写 → 直接 `opencode run`
-- ✈️ 战机改为 25×28 像素位图（机头/座舱/主翼/尾翼/双喷口+尾焰），暂停菜单（A继续/长按A设置/B重开/长按B菜单）
+- 📱 **手机桌面风主菜单（竖屏）**：渐变壁纸、状态栏（JARVIS + 电量）、2×2 彩色圆角应用图标（骰子/工具/飞机/语音）、图标下方名称、页点 + Home 指示条；选中白色双线描边
+- ✈️ **飞机大战 v4**：
+  - **武器等级**：击杀累积 40 分升 1 级（Lv1 单发 → Lv2 双发 → Lv3 三发），受击降回 Lv1，屏幕显示 Lv
+  - **粒子爆炸**：击毁敌机/BOSS/被击中都有火花粒子
+  - **BOSS 预警**：刷 BOSS 前闪烁 WARNING + 警报音
+  - **BOSS 三套弹幕轮换**：五向扇 / 瞄准三连 / 七向扇
+  - 受击红框闪屏、BOSS 击破金框闪屏
+- ⚙️ **设置留在飞机大战**：暂停 → 长按 A 进设置（A调整 B换项 长按B返回）
+- 🎙 语音链路实测通过：设备录音 1.5s → WAV 落盘 → whisper 转写（自动转简体）→ `opencode run`
 
 ## v3.2 回顾
 
@@ -50,10 +54,13 @@ M5Stack **StickS3 (K150)** 上的多功能聚会盒子：骰子喝酒、体感�
 
 ```bash
 brew install whisper-cpp
+pip3 install --user zhconv     # 繁体→简体
 mkdir -p ~/.cache/whisper
 curl -L -o ~/.cache/whisper/ggml-base.bin \
   https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin
 ```
+
+> 本机已装好 whisper-cli、zhconv 和 ggml-base 模型（141MB），可直接用。
 
 ### 使用
 

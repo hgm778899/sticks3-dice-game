@@ -1,6 +1,6 @@
 /*
  * ─────────────────────────────────────────────────────────────
- *  StickS3 骰子喝酒 · v3.3
+ *  StickS3 骰子喝酒 · v3.4
  * ─────────────────────────────────────────────────────────────
  *
  *  硬件 : M5Stack StickS3 (K150)
@@ -15,7 +15,7 @@
  *    · A+B 组合键 跳过当前玩家
  *    · B键短按  切换模式 / B键长按 设置（人数、音量、音效、播报）
  *
- *  v3.3 新增 :
+ *  v3.4 新增 :
  *    · 语音播报：预录中文片段拼接（玩家/口数/酒种/特殊结果），离线即时
  *    · 设置页增加「播报」开关，音量统一控制，掉电保存
  *
@@ -815,57 +815,80 @@ static void drawTestPage() {
   M5.Lcd.drawRect(0, 0, SCR_W, SCR_H, C_GOLD);
 }
 
-/* ═════════════ 主菜单（竖屏像素风） ═════════════ */
-static void drawMenuIcon(int i, int x, int y, uint16_t c) {
+/* ═════════════ 主菜单（手机桌面风） ═════════════ */
+static void drawBatteryPortrait() {
+  int x = 112, y = 4;
+  M5.Lcd.drawRect(x, y, 14, 8, 0x8A8A96);
+  M5.Lcd.fillRect(x + 14, y + 2, 2, 4, 0x8A8A96);
+  if (battery >= 0) {
+    int w = battery * 12 / 100;
+    if (w < 1) w = 1;
+    uint16_t c = (battery <= 20) ? 0xFF4040 : (battery <= 50 ? 0xFDCB60 : 0x39E75F);
+    M5.Lcd.fillRect(x + 1, y + 1, w, 6, c);
+    char b[6];
+    snprintf(b, sizeof(b), "%d", battery);
+    cnDrawRight(x - 2, 0, b, 0x9A9AA6, false);
+  }
+}
+
+static void drawAppGlyph(int i, int x, int y, uint16_t c) {
   if (i == 0) {              // 骰子
-    M5.Lcd.drawRect(x, y, 15, 15, c);
-    M5.Lcd.fillRect(x + 3, y + 3, 3, 3, c);
-    M5.Lcd.fillRect(x + 9, y + 3, 3, 3, c);
-    M5.Lcd.fillRect(x + 6, y + 6, 3, 3, c);
-    M5.Lcd.fillRect(x + 3, y + 9, 3, 3, c);
-    M5.Lcd.fillRect(x + 9, y + 9, 3, 3, c);
-  } else if (i == 1) {       // 工具（柱状）
-    M5.Lcd.fillRect(x, y + 3, 4, 12, c);
-    M5.Lcd.fillRect(x + 6, y + 7, 4, 8, c);
-    M5.Lcd.fillRect(x + 12, y, 4, 15, c);
+    M5.Lcd.drawRoundRect(x, y, 20, 20, 4, c);
+    M5.Lcd.fillRect(x + 4, y + 4, 3, 3, c);
+    M5.Lcd.fillRect(x + 13, y + 4, 3, 3, c);
+    M5.Lcd.fillRect(x + 8, y + 8, 3, 3, c);
+    M5.Lcd.fillRect(x + 4, y + 13, 3, 3, c);
+    M5.Lcd.fillRect(x + 13, y + 13, 3, 3, c);
+  } else if (i == 1) {       // 工具
+    M5.Lcd.fillRect(x + 2, y + 5, 5, 15, c);
+    M5.Lcd.fillRect(x + 9, y + 10, 5, 10, c);
+    M5.Lcd.fillRect(x + 16, y + 2, 5, 18, c);
   } else if (i == 2) {       // 飞机
-    M5.Lcd.fillTriangle(x + 8, y, x + 1, y + 13, x + 15, y + 13, c);
-    M5.Lcd.fillRect(x + 5, y + 13, 7, 3, c);
+    M5.Lcd.fillRect(x + 9, y + 2, 3, 16, c);
+    M5.Lcd.fillTriangle(x + 11, y + 2, x + 1, y + 15, x + 21, y + 15, c);
+    M5.Lcd.fillRect(x + 7, y + 16, 9, 3, c);
   } else {                   // 麦克风
-    M5.Lcd.fillRoundRect(x + 5, y + 1, 6, 10, 2, c);
-    M5.Lcd.drawCircle(x + 8, y + 8, 6, c);
-    M5.Lcd.fillRect(x + 7, y + 13, 2, 3, c);
-    M5.Lcd.fillRect(x + 4, y + 15, 9, 2, c);
+    M5.Lcd.fillRoundRect(x + 6, y + 1, 8, 13, 4, c);
+    M5.Lcd.drawCircle(x + 10, y + 9, 8, c);
+    M5.Lcd.fillRect(x + 9, y + 16, 2, 4, c);
+    M5.Lcd.fillRect(x + 5, y + 19, 10, 2, c);
   }
 }
 
 static void drawMenu() {
   M5.Lcd.setRotation(0);
-  M5.Lcd.fillScreen(0x06060A);
-  for (int x = 0; x < PW; x += 8)
-    for (int y = 0; y < PH; y += 8)
-      M5.Lcd.drawPixel(x, y, 0x101018);
+  M5.Lcd.fillGradientRect(0, 0, PW, PH, 0x141E33, 0x05060A,
+                          lgfx::v1::fill_style_t::vertical_linear);
+  for (int i = 0; i < 22; ++i)
+    M5.Lcd.drawPixel(random(PW), random(22, 196), 0x1C2638);
 
-  drawPixelText("JARVIS", 10, 9, 2, C_CYAN);
-  cnDrawRight(126, 9, "v3.3", 0x555566, false);
-  M5.Lcd.fillRect(0, 30, PW, 2, 0xFD20);
+  // 状态栏
+  cnDraw(6, 1, "JARVIS", 0x8FD7FF, false);
+  drawBatteryPortrait();
 
   static const char* names[4] = { "骰子喝酒", "工具包", "飞机大战", "语音输入" };
+  static const uint16_t colors[4] = { 0xFB40, 0x2BE0, 0x2C5F, 0xA81F };
   for (int i = 0; i < 4; ++i) {
-    int y = 42 + i * 44;
+    int x = 16 + (i % 2) * 57;
+    int y = 46 + (i / 2) * 64;
     bool sel = (i == menuSel);
+    M5.Lcd.fillRoundRect(x, y, 46, 46, 11, colors[i]);
+    drawAppGlyph(i, x + 13, y + 13, 0xFFFFFF);
     if (sel) {
-      M5.Lcd.drawRect(2, y, PW - 4, 40, 0xFD20);
-      M5.Lcd.drawRect(3, y + 1, PW - 6, 38, 0xFD20);
-      M5.Lcd.fillRect(4, y + 2, PW - 8, 36, 0x181008);
-      M5.Lcd.fillTriangle(120, y + 14, 120, y + 26, 127, y + 20, 0xFD20);
-    } else {
-      M5.Lcd.drawRect(2, y, PW - 4, 40, 0x24242E);
+      M5.Lcd.drawRoundRect(x - 3, y - 3, 52, 52, 13, 0xFFFFFF);
+      M5.Lcd.drawRoundRect(x - 2, y - 2, 50, 50, 12, 0xFFFFFF);
     }
-    drawMenuIcon(i, 10, y + 12, 0xFD20);
-    cnDraw(34, y + 12, names[i], sel ? C_TEXT : 0xB8B8C4, false);
+    cnDrawCenterAt(x + 23, y + 50, names[i], sel ? 0xFFFFFF : 0xB8C0D0, false);
   }
-  cnDrawCenterAt(PW / 2, 222, "B换项 A进入", 0x666678, false);
+
+  // 页点
+  for (int i = 0; i < 4; ++i) {
+    int dx = 67 - 18 + i * 12;
+    if (i == menuSel) M5.Lcd.fillRoundRect(dx - 4, 206, 9, 4, 2, 0xFFFFFF);
+    else M5.Lcd.fillCircle(dx, 208, 2, 0x4A4F5E);
+  }
+  // Home 指示条
+  M5.Lcd.fillRoundRect(67 - 24, 226, 48, 4, 2, 0x5A6070);
 }
 
 /* ═════════════ 工具包 ═════════════ */
@@ -999,7 +1022,8 @@ struct EBullet { float x, y, vx; bool on; };
 struct PEnemy { float x, y, vy; uint8_t hp, type; uint32_t nextShot; bool on; };
 struct PPick { float x, y; uint8_t kind; bool on; };
 struct PStar { uint8_t x, y, spd; };
-struct PBoss { float x, dir; int16_t hp, maxhp; uint32_t nextShot; bool on; };
+struct PBoss { float x, dir; int16_t hp, maxhp; uint32_t nextShot; uint8_t pattern; bool on; };
+struct PParticle { float x, y, vx, vy; uint8_t life; uint16_t color; };
 
 static PBullet pbul[10];
 static EBullet ebul[12];
@@ -1007,6 +1031,13 @@ static PEnemy pen[6];
 static PPick pickups[3];
 static PStar stars[24];
 static PBoss boss;
+static PParticle parts[26];
+static uint8_t weaponLv;
+static uint16_t nextWeaponScore;
+static bool bossWarn;
+static uint32_t bossWarnUntil;
+static uint32_t hitFlashUntil;
+static uint32_t goldFlashUntil;
 
 static float planeX = PW / 2;
 static float tiltBase = 0;
@@ -1043,6 +1074,13 @@ static void planeInit() {
   boss.on = false;
   bossCount = 0;
   nextBossScore = 70;
+  weaponLv = 1;
+  nextWeaponScore = 40;
+  bossWarn = false;
+  bossWarnUntil = 0;
+  hitFlashUntil = 0;
+  goldFlashUntil = 0;
+  for (auto& pt : parts) pt.life = 0;
   planePaused = false;
   starsInit();
   lastShotMs = lastSpawnMs = millis();
@@ -1087,6 +1125,19 @@ static void planeCalibrate() {
   }
   float d = (n ? sum / n : 0) - tiltBase;
   tiltDir = (d < 0 && fabsf(d) >= 0.04f) ? -1.0f : 1.0f;
+}
+
+static void spawnBurst(float x, float y, uint16_t c, uint8_t n) {
+  for (int i = 0; i < n; ++i)
+    for (auto& p : parts) if (p.life == 0) {
+      p.x = x;
+      p.y = y;
+      p.vx = random(-120, 121) / 100.0f;
+      p.vy = random(-140, 41) / 100.0f;
+      p.life = 12 + random(0, 10);
+      p.color = c;
+      break;
+    }
 }
 
 // 战机位图（25x28, bit0=最左）
@@ -1202,7 +1253,30 @@ static void drawPlaneFrame(uint32_t now) {
     M5.Lcd.fillCircle(bx, 53, 3, C_GOLD);
   }
 
+  // 粒子
+  for (auto& p : parts) if (p.life) {
+    p.x += p.vx;
+    p.y += p.vy;
+    p.vy += 0.05f;
+    --p.life;
+    M5.Lcd.fillRect((int)p.x, (int)p.y, 2, 2, p.color);
+  }
+
+  // BOSS 预警
+  if (bossWarn && ((now / 140) & 1))
+    cnDrawCenterAt(PW / 2, 88, "WARNING", 0xFF4040, true);
+
+  if (boss.on) cnDrawCenterAt(PW / 2, 20, "BOSS", C_GOLD, false);
+
+  // 火力等级
+  char lv[8];
+  snprintf(lv, sizeof(lv), "Lv%u", weaponLv);
+  cnDraw(6, 218, lv, C_CYAN, false);
+
   drawPlaneSprite(now);
+
+  if (now < hitFlashUntil) M5.Lcd.drawRect(0, 0, PW, PH, 0xFF2020);
+  if (now < goldFlashUntil) M5.Lcd.drawRect(0, 0, PW, PH, 0xFD20);
 }
 
 static void drawPauseOverlay() {
@@ -1390,45 +1464,80 @@ static bool playPlaneRound() {
     if (M5.BtnA.wasPressed()) planeBomb(now);
 
     // 自动开火（三向火力 8 秒）
-    if (now - lastShotMs >= 190) {
+    if (now - lastShotMs >= 185) {
       lastShotMs = now;
-      bool power = now < powerUntil;
-      for (auto& bl : pbul) if (!bl.on) {
-        bl.on = true;
-        bl.x = planeX;
-        bl.y = PLAY_Y - 26;
-        if (power) break;
+      float offs[6];
+      int n = 0;
+      if (weaponLv <= 1) {
+        offs[n++] = 0;
+      } else if (weaponLv == 2) {
+        offs[n++] = -4;
+        offs[n++] = 4;
+      } else {
+        offs[n++] = 0;
+        offs[n++] = -8;
+        offs[n++] = 8;
       }
-      if (power) {
-        int n2 = 0;
-        float offs[2] = { -10.0f, 10.0f };
+      if (now < powerUntil) {
+        offs[n++] = -13;
+        offs[n++] = 13;
+      }
+      for (int k = 0; k < n; ++k)
         for (auto& bl : pbul) if (!bl.on) {
           bl.on = true;
-          bl.x = planeX + offs[n2++];
-          bl.y = PLAY_Y - 22;
-          if (n2 >= 2) break;
+          bl.x = planeX + offs[k];
+          bl.y = PLAY_Y - 26 + (k >= 3 ? 4 : 0);
+          break;
         }
-      }
       if (soundOn) M5.Speaker.tone(1900, 8);
     }
     for (auto& bl : pbul) if (bl.on) { bl.y -= 7.5f; if (bl.y < 14) bl.on = false; }
 
-    // BOSS 波次
-    if (!boss.on && planeScore >= nextBossScore) bossSpawn(now);
+    // BOSS 预警
+    if (!boss.on && !bossWarn && planeScore >= nextBossScore) {
+      bossWarn = true;
+      bossWarnUntil = now + 1100;
+      if (soundOn) { M5.Speaker.tone(880, 120); delay(130); M5.Speaker.tone(440, 160); }
+    }
+    if (bossWarn && now >= bossWarnUntil) {
+      bossWarn = false;
+      bossSpawn(now);
+    }
     if (boss.on) {
       boss.x += boss.dir;
       if (boss.x < 24) { boss.x = 24; boss.dir = fabsf(boss.dir); }
       if (boss.x > PW - 24) { boss.x = PW - 24; boss.dir = -fabsf(boss.dir); }
       if (now > boss.nextShot) {
-        boss.nextShot = now + random(850, 1300);
-        for (int k = -2; k <= 2; ++k) {
-          for (auto& eb : ebul) if (!eb.on) {
-            eb.on = true;
-            eb.x = boss.x;
-            eb.y = 64;
-            eb.vx = k * 0.35f;
-            break;
-          }
+        boss.nextShot = now + random(800, 1200);
+        boss.pattern = (boss.pattern + 1) % 3;
+        if (boss.pattern == 0) {          // 五向扇
+          for (int k = -2; k <= 2; ++k)
+            for (auto& eb : ebul) if (!eb.on) {
+              eb.on = true;
+              eb.x = boss.x;
+              eb.y = 64;
+              eb.vx = k * 0.35f;
+              break;
+            }
+        } else if (boss.pattern == 1) {   // 瞄准三连
+          float base = (planeX - boss.x) * 0.012f;
+          for (int k = -1; k <= 1; ++k)
+            for (auto& eb : ebul) if (!eb.on) {
+              eb.on = true;
+              eb.x = boss.x;
+              eb.y = 64;
+              eb.vx = base + k * 0.25f;
+              break;
+            }
+        } else {                          // 七向扇
+          for (int k = -3; k <= 3; ++k)
+            for (auto& eb : ebul) if (!eb.on) {
+              eb.on = true;
+              eb.x = boss.x;
+              eb.y = 64;
+              eb.vx = k * 0.22f;
+              break;
+            }
         }
       }
     }
@@ -1466,6 +1575,12 @@ static bool playPlaneRound() {
           comboAt = now;
           uint16_t mult = 1 + (planeCombo / 4 > 4 ? 4 : planeCombo / 4);
           planeScore += (e.type ? 3 : 1) * mult;
+          if (planeScore >= nextWeaponScore && weaponLv < 3) {
+            ++weaponLv;
+            nextWeaponScore = planeScore + 40;
+            if (soundOn) { M5.Speaker.tone(1568, 40); delay(50); M5.Speaker.tone(2093, 60); }
+          }
+          spawnBurst(e.x, e.y, (e.type == 1) ? 0xB81F : (e.type == 2 ? 0xFC60 : 0xF800), 6);
           if (random(100) < 22) {
             for (auto& p : pickups) if (!p.on) {
               p.on = true;
@@ -1504,7 +1619,11 @@ static bool playPlaneRound() {
         } else {
           if (planeLives) --planeLives;
           planeCombo = 0;
+          weaponLv = 1;
+          nextWeaponScore = planeScore + 40;
           invUntil = now + 1500;
+          hitFlashUntil = now + 160;
+          spawnBurst(planeX, PLANE_CY, 0x07FF, 10);
           if (soundOn) M5.Speaker.tone(200, 220);
         }
         if (planeLives == 0) break;
@@ -1520,6 +1639,9 @@ static bool playPlaneRound() {
           planeScore += 40;
           ++bossCount;
           nextBossScore = planeScore + 80 + bossCount * 30;
+          spawnBurst(boss.x, 55, 0xB81F, 14);
+          spawnBurst(boss.x, 55, 0xFD20, 8);
+          goldFlashUntil = now + 250;
           for (int k = 0; k < 2; ++k)
             for (auto& p : pickups) if (!p.on) {
               p.on = true;
@@ -1548,7 +1670,11 @@ static bool playPlaneRound() {
         } else {
           if (planeLives) --planeLives;
           planeCombo = 0;
+          weaponLv = 1;
+          nextWeaponScore = planeScore + 40;
           invUntil = now + 1500;
+          hitFlashUntil = now + 160;
+          spawnBurst(planeX, PLANE_CY, 0x07FF, 10);
           if (soundOn) M5.Speaker.tone(200, 220);
         }
       }
@@ -2439,7 +2565,7 @@ void setup() {
   loadState();
   applyVolume();
 
-  Serial.printf("[dice] boot ok v3.3 board=%d players=%d cur=%d vol=%d snd=%d vc=%d\n",
+  Serial.printf("[dice] boot ok v3.4 board=%d players=%d cur=%d vol=%d snd=%d vc=%d\n",
                 (int)M5.getBoard(), playerCount, curPlayer, volumePct,
                 soundOn ? 1 : 0, voiceOn ? 1 : 0);
 

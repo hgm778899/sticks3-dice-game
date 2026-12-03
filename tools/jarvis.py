@@ -17,6 +17,11 @@ import sys
 import time
 import wave
 
+try:
+    from zhconv import convert as _zh_convert
+except Exception:
+    _zh_convert = None
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..")
 
@@ -41,6 +46,11 @@ def transcribe(wav_path, model):
         print("⚠️  whisper 失败：%s" % (r.stderr[-300:]))
         return None
     text = " ".join(l.strip() for l in r.stdout.splitlines() if l.strip())
+    if text and _zh_convert:
+        try:
+            text = _zh_convert(text, "zh-cn")
+        except Exception:
+            pass
     return text or None
 
 
