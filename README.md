@@ -152,3 +152,9 @@ StickS3_DiceGame/
 - 屏幕上下颠倒 → `setup()` 中 `setRotation(1)` 改 `3`
 - 电源：双击侧面电源键关机
 - 改规则：`resolveRoll()` / `resolveDuel()` / `CARDS_TRUTH` / `CARDS_DARE` / `gen_voice.py` 的 `CLIPS`
+
+---
+
+## 📄 开源协议
+
+[MIT](LICENSE) © 2026 尼克 (hgm778899)
