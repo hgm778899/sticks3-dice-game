@@ -1,6 +1,6 @@
 /*
  * ─────────────────────────────────────────────────────────────
- *  StickS3 骰子喝酒 · v3.2
+ *  StickS3 骰子喝酒 · v3.3
  * ─────────────────────────────────────────────────────────────
  *
  *  硬件 : M5Stack StickS3 (K150)
@@ -15,7 +15,7 @@
  *    · A+B 组合键 跳过当前玩家
  *    · B键短按  切换模式 / B键长按 设置（人数、音量、音效、播报）
  *
- *  v3.2 新增 :
+ *  v3.3 新增 :
  *    · 语音播报：预录中文片段拼接（玩家/口数/酒种/特殊结果），离线即时
  *    · 设置页增加「播报」开关，音量统一控制，掉电保存
  *
@@ -45,9 +45,9 @@ static const int DIE_Y = 67;
 enum Mode : uint8_t { M_ROLL = 0, M_DUEL, M_CARD, M_BOARD, M_COUNT };
 static const char* MODE_NAME[M_COUNT] = { "摇骰喝酒", "比大小", "大冒险", "记分板" };
 
-// 应用（主菜单）
-enum App : uint8_t { APP_MENU = 0, APP_DICE, APP_TOOLS, APP_PLANE, APP_COUNT };
-static const char* APP_ENTRY[3] = { "骰子喝酒", "工具包", "飞机大战" };
+// 应用（主菜单）: 骰子 / 工具 / 飞机 / 语音输入
+enum App : uint8_t { APP_MENU = 0, APP_DICE, APP_TOOLS, APP_PLANE, APP_VOICE, APP_COUNT };
+static const char* APP_ENTRY[4] = { "骰子喝酒", "工具包", "飞机大战", "语音输入" };
 
 // 工具包子工具
 enum Tool : uint8_t { T_SW = 0, T_LEVEL, T_METRO, T_COUNT };
@@ -373,6 +373,49 @@ static void cnDrawWrapped(const char* s, int x, int y, int maxW, int lineH, uint
     p += n;
   }
   M5.Lcd.endWrite();
+}
+
+/* ═════════════ 像素字体（5x7: J A R V I S） ═════════════ */
+static const uint8_t PIXFONT[6][7] = {
+  { 0b01111, 0b00001, 0b00001, 0b00001, 0b10001, 0b10001, 0b01110 },  // J
+  { 0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001 },  // A
+  { 0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001 },  // R
+  { 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100 },  // V
+  { 0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b11111 },  // I
+  { 0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110 },  // S
+};
+
+static int pixCharIndex(char c) {
+  switch (c) {
+    case 'J': return 0;
+    case 'A': return 1;
+    case 'R': return 2;
+    case 'V': return 3;
+    case 'I': return 4;
+    case 'S': return 5;
+  }
+  return -1;
+}
+
+static int pixelTextWidth(const char* s, int scale) {
+  int n = strlen(s);
+  return n ? n * 6 * scale - scale : 0;
+}
+
+static void drawPixelText(const char* s, int x, int y, int scale, uint16_t color) {
+  int cx = x;
+  for (const char* p = s; *p; ++p) {
+    int idx = pixCharIndex(*p);
+    if (idx < 0) { cx += 4 * scale; continue; }
+    for (int row = 0; row < 7; ++row) {
+      uint8_t bits = PIXFONT[idx][row];
+      for (int col = 0; col < 5; ++col) {
+        if (bits & (1 << (4 - col)))
+          M5.Lcd.fillRect(cx + col * scale, y + row * scale, scale, scale, color);
+      }
+    }
+    cx += 6 * scale;
+  }
 }
 
 /* ═════════════ 音效 ═════════════ */
@@ -772,7 +815,7 @@ static void drawTestPage() {
   M5.Lcd.drawRect(0, 0, SCR_W, SCR_H, C_GOLD);
 }
 
-/* ═════════════ 主菜单（竖屏扁平化） ═════════════ */
+/* ═════════════ 主菜单（竖屏像素风） ═════════════ */
 static void drawMenuIcon(int i, int x, int y, uint16_t c) {
   if (i == 0) {              // 骰子
     M5.Lcd.drawRect(x, y, 15, 15, c);
@@ -788,39 +831,41 @@ static void drawMenuIcon(int i, int x, int y, uint16_t c) {
   } else if (i == 2) {       // 飞机
     M5.Lcd.fillTriangle(x + 8, y, x + 1, y + 13, x + 15, y + 13, c);
     M5.Lcd.fillRect(x + 5, y + 13, 7, 3, c);
-  } else {                   // 设置（滑杆）
-    M5.Lcd.fillRect(x, y + 3, 16, 2, c);
-    M5.Lcd.fillCircle(x + 5, y + 4, 3, c);
-    M5.Lcd.fillRect(x, y + 11, 16, 2, c);
-    M5.Lcd.fillCircle(x + 11, y + 12, 3, c);
+  } else {                   // 麦克风
+    M5.Lcd.fillRoundRect(x + 5, y + 1, 6, 10, 2, c);
+    M5.Lcd.drawCircle(x + 8, y + 8, 6, c);
+    M5.Lcd.fillRect(x + 7, y + 13, 2, 3, c);
+    M5.Lcd.fillRect(x + 4, y + 15, 9, 2, c);
   }
 }
 
 static void drawMenu() {
   M5.Lcd.setRotation(0);
-  M5.Lcd.fillScreen(0x0A0A0E);
+  M5.Lcd.fillScreen(0x06060A);
+  for (int x = 0; x < PW; x += 8)
+    for (int y = 0; y < PH; y += 8)
+      M5.Lcd.drawPixel(x, y, 0x101018);
 
-  M5.Lcd.fillRect(0, 0, PW, 34, 0x111118);
-  M5.Lcd.fillRect(0, 34, PW, 2, 0xFD20);
-  cnDraw(10, 5, "聚会盒子", C_TEXT, true);
+  drawPixelText("JARVIS", 10, 9, 2, C_CYAN);
+  cnDrawRight(126, 9, "v3.3", 0x555566, false);
+  M5.Lcd.fillRect(0, 30, PW, 2, 0xFD20);
 
-  static const char* names[4] = { "骰子喝酒", "工具包", "飞机大战", "设置" };
+  static const char* names[4] = { "骰子喝酒", "工具包", "飞机大战", "语音输入" };
   for (int i = 0; i < 4; ++i) {
-    int y = 40 + i * 46;
+    int y = 42 + i * 44;
     bool sel = (i == menuSel);
     if (sel) {
-      M5.Lcd.fillRect(0, y, PW, 44, 0xFD20);
+      M5.Lcd.drawRect(2, y, PW - 4, 40, 0xFD20);
+      M5.Lcd.drawRect(3, y + 1, PW - 6, 38, 0xFD20);
+      M5.Lcd.fillRect(4, y + 2, PW - 8, 36, 0x181008);
+      M5.Lcd.fillTriangle(120, y + 14, 120, y + 26, 127, y + 20, 0xFD20);
     } else {
-      M5.Lcd.fillRect(0, y, PW, 44, 0x0F0F14);
-      M5.Lcd.drawFastHLine(0, y + 44, PW, 0x1A1A22);
+      M5.Lcd.drawRect(2, y, PW - 4, 40, 0x24242E);
     }
-    uint16_t ic = sel ? 0x000000 : 0xFD20;
-    uint16_t tc = sel ? 0x000000 : C_TEXT;
-    drawMenuIcon(i, 12, y + 14, ic);
-    cnDraw(40, y + 13, names[i], tc, false);
-    if (sel) cnDrawRight(120, y + 13, ">", 0x000000, false);
+    drawMenuIcon(i, 10, y + 12, 0xFD20);
+    cnDraw(34, y + 12, names[i], sel ? C_TEXT : 0xB8B8C4, false);
   }
-  cnDrawCenterAt(PW / 2, 224, "B换项 A进入", 0x77778A, false);
+  cnDrawCenterAt(PW / 2, 222, "B换项 A进入", 0x666678, false);
 }
 
 /* ═════════════ 工具包 ═════════════ */
@@ -1161,15 +1206,53 @@ static void drawPlaneFrame(uint32_t now) {
 }
 
 static void drawPauseOverlay() {
-  M5.Lcd.fillRect(8, 66, PW - 16, 120, 0x0A0A10);
-  M5.Lcd.drawRect(8, 66, PW - 16, 120, 0xFD20);
-  cnDrawCenterAt(PW / 2, 76, "已暂停", C_GOLD, true);
+  M5.Lcd.fillRect(8, 56, PW - 16, 150, 0x0A0A10);
+  M5.Lcd.drawRect(8, 56, PW - 16, 150, 0xFD20);
+  cnDrawCenterAt(PW / 2, 68, "已暂停", C_GOLD, true);
   char b[24];
   snprintf(b, sizeof(b), "分数 %u", planeScore);
-  cnDrawCenterAt(PW / 2, 112, b, C_TEXT, false);
-  cnDrawCenterAt(PW / 2, 138, "A继续", C_TEXT, false);
-  cnDrawCenterAt(PW / 2, 158, "B重开", C_TEXT, false);
-  cnDrawCenterAt(PW / 2, 176, "长按B回菜单", C_DIM, false);
+  cnDrawCenterAt(PW / 2, 100, b, C_TEXT, false);
+  cnDrawCenterAt(PW / 2, 122, "A继续", C_TEXT, false);
+  cnDrawCenterAt(PW / 2, 140, "长按A设置", 0x9A9AA6, false);
+  cnDrawCenterAt(PW / 2, 160, "B重开", C_TEXT, false);
+  cnDrawCenterAt(PW / 2, 178, "长按B回菜单", C_DIM, false);
+}
+
+// 暂停中的设置页（A调整 B换项 长按B返回）
+static void runSettingsOverlay() {
+  settingsOpen = true;
+  settingsItem = 0;
+  drawSettings();
+  bool bl = false;
+  while (true) {
+    M5.update();
+    if (M5.BtnB.pressedFor(700)) bl = true;
+    if (M5.BtnB.wasReleased()) {
+      if (bl) break;
+      settingsItem = (settingsItem + 1) % 4;
+      sfxClick();
+      drawSettings();
+    }
+    if (M5.BtnA.wasPressed()) {
+      if (settingsItem == 0) {
+        playerCount = (playerCount >= 8) ? 2 : playerCount + 1;
+        if (curPlayer >= playerCount) curPlayer = 0;
+      } else if (settingsItem == 1) {
+        volumePct = (volumePct >= 100) ? 0 : volumePct + 20;
+        applyVolume();
+      } else if (settingsItem == 2) {
+        soundOn = !soundOn;
+      } else {
+        voiceOn = !voiceOn;
+        if (!voiceOn) M5.Speaker.stop();
+      }
+      saveState();
+      sfxClick();
+      drawSettings();
+    }
+    delay(10);
+  }
+  settingsOpen = false;
 }
 
 static void drawPlaneOver() {
@@ -1229,6 +1312,8 @@ static bool playPlaneRound() {
   planeInit();
   uint32_t bothSince = 0;
   uint32_t pauseBAt = 0;
+  uint32_t aPauseAt = 0;
+  bool aLongHeld = false;
 
   while (true) {
     M5.update();
@@ -1247,14 +1332,22 @@ static bool playPlaneRound() {
     }
 
     if (planePaused) {
-      if (M5.BtnA.wasPressed()) {
-        planePaused = false;
-        drawPlaneFrame(now);
-      } else if (M5.BtnB.wasPressed()) {
-        pauseBAt = now;
+      if (M5.BtnA.wasPressed()) aPauseAt = now;
+      if (M5.BtnA.pressedFor(700) && !aLongHeld) {
+        aLongHeld = true;
+        runSettingsOverlay();
+        drawPauseOverlay();
+      } else if (aPauseAt && M5.BtnA.wasReleased()) {
+        if (!aLongHeld) {
+          planePaused = false;
+          drawPlaneFrame(now);
+        }
+        aPauseAt = 0;
+        aLongHeld = false;
       }
+      if (M5.BtnB.wasPressed()) pauseBAt = now;
       if (M5.BtnB.pressedFor(800)) { planeQuit = true; return false; }
-      if (pauseBAt && M5.BtnB.wasReleased()) {
+      if (pauseBAt && M5.BtnB.wasReleased() && !aLongHeld) {
         planeRestart = true;
         return true;
       }
@@ -1508,6 +1601,154 @@ static void runPlaneGame() {
   drawPlaneOver();
 }
 
+/* ═════════════ 贾维斯 · 语音输入 ═════════════ */
+static const size_t MIC_CHUNK = 8000;       // 0.5s @16kHz
+static const size_t MIC_MAX = 16000 * 6;    // 6s
+static int16_t* micBuf = nullptr;
+static volatile size_t micDone = 0;
+static volatile bool micActive = false;
+static bool voiceRec = false;
+static uint32_t voiceWarmUntil = 0;
+static uint32_t voiceStartMs = 0;
+static uint32_t voiceSentMs = 0;
+static size_t voiceSentSamples = 0;
+static uint32_t voiceLastDraw = 0;
+
+static void micReleaseCb(void*, void*, size_t len) {
+  if (!micActive) return;
+  size_t done = micDone + len;
+  micDone = done;
+  if (done + MIC_CHUNK <= MIC_MAX)
+    M5.Mic.record(micBuf + done, MIC_CHUNK, 16000);
+}
+
+static void voiceExit() {
+  micActive = false;
+  voiceRec = false;
+  if (M5.Mic.isRunning()) M5.Mic.end();
+}
+
+static void drawMicIcon(int x, int y, uint16_t c) {
+  M5.Lcd.fillRoundRect(x + 4, y, 8, 13, 4, c);
+  M5.Lcd.drawCircle(x + 8, y + 10, 7, c);
+  M5.Lcd.fillRect(x + 7, y + 17, 2, 4, c);
+  M5.Lcd.fillRect(x + 3, y + 21, 10, 2, c);
+}
+
+static void drawVoice() {
+  M5.Lcd.setRotation(0);
+  M5.Lcd.fillScreen(0x06060A);
+  for (int x = 0; x < PW; x += 8)
+    for (int y = 0; y < PH; y += 8)
+      M5.Lcd.drawPixel(x, y, 0x101018);
+
+  drawPixelText("JARVIS", 10, 9, 2, C_CYAN);
+  M5.Lcd.fillRect(0, 30, PW, 2, 0xFD20);
+
+  drawMicIcon(53, 42, voiceRec ? 0xFF4040 : 0xFD20);
+
+  char b[24];
+  if (voiceRec) {
+    snprintf(b, sizeof(b), "录音 %.1fs", (millis() - voiceStartMs) / 1000.0f);
+    cnDrawCenterAt(PW / 2, 78, b, 0xFF6060, false);
+  } else if (millis() < voiceWarmUntil) {
+    cnDrawCenterAt(PW / 2, 78, "麦克风预热", C_DIM, false);
+  } else if (voiceSentMs && millis() - voiceSentMs < 4000) {
+    snprintf(b, sizeof(b), "已发送 %.1fs", voiceSentSamples / 16000.0f);
+    cnDrawCenterAt(PW / 2, 78, b, C_GREEN, false);
+  } else {
+    cnDrawCenterAt(PW / 2, 78, "按住A说话", C_TEXT, false);
+  }
+
+  M5.Lcd.drawRect(22, 98, 91, 10, 0x333344);
+  if (voiceRec && micBuf) {
+    size_t from = (micDone > MIC_CHUNK) ? micDone - MIC_CHUNK : 0;
+    size_t n = micDone - from;
+    float rms = 0;
+    size_t cnt = 0;
+    for (size_t i = from; i < from + n; i += 16, ++cnt) rms += abs(micBuf[i]);
+    rms = cnt ? rms / cnt : 0;
+    int w = (int)(rms / 25);
+    if (w > 87) w = 87;
+    M5.Lcd.fillRect(24, 100, w, 6, w > 60 ? 0xFF4040 : 0xFD20);
+  }
+
+  cnDrawCenterAt(PW / 2, 120, "录音发到电脑转写", 0x9A9AA6, false);
+  cnDrawCenterAt(PW / 2, 138, "结果直送 opencode", 0x777788, false);
+  M5.Lcd.fillRect(8, 158, PW - 16, 1, 0x1C1C24);
+  cnDrawCenterAt(PW / 2, 170, "按住A录音", C_TEXT, false);
+  cnDrawCenterAt(PW / 2, 188, "松开A发送", 0x9A9AA6, false);
+  cnDrawCenterAt(PW / 2, 214, "B返回菜单", 0x555566, false);
+}
+
+static void voiceEnter() {
+  app = APP_VOICE;
+  if (!M5.Mic.isRunning()) {
+    M5.Mic.setBufferReleaseCallback(nullptr, micReleaseCb);
+    M5.Mic.begin();
+  }
+  voiceWarmUntil = millis() + 1100;
+  voiceRec = false;
+  voiceSentMs = 0;
+  drawVoice();
+}
+
+static void voiceStart() {
+  if (voiceRec || millis() < voiceWarmUntil) return;
+  if (!micBuf) {
+    micBuf = (int16_t*)heap_caps_malloc(MIC_MAX * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!micBuf) micBuf = (int16_t*)malloc(MIC_MAX * 2);
+    if (!micBuf) return;
+  }
+  micDone = 0;
+  micActive = true;
+  bool ok = M5.Mic.record(micBuf, MIC_CHUNK, 16000);
+  if (ok) ok = M5.Mic.record(micBuf + MIC_CHUNK, MIC_CHUNK, 16000);
+  if (!ok) { micActive = false; return; }
+  voiceRec = true;
+  voiceStartMs = millis();
+  voiceLastDraw = 0;
+  if (soundOn) M5.Speaker.tone(1200, 30);
+  drawVoice();
+}
+
+static void voiceStop() {
+  if (!voiceRec) return;
+  micActive = false;
+  voiceRec = false;
+  size_t n = micDone;
+  voiceSentSamples = n;
+  voiceSentMs = millis();
+  if (soundOn) M5.Speaker.tone(800, 40);
+  if (n > 1600) {
+    Serial.printf("[jarvis] audio %u %u\n", (unsigned)n, 16000);
+    Serial.write((const uint8_t*)micBuf, n * 2);
+    Serial.flush();
+  }
+  drawVoice();
+}
+
+static void voiceSelfTest() {
+  if (!M5.Mic.isRunning()) {
+    M5.Mic.setBufferReleaseCallback(nullptr, micReleaseCb);
+    M5.Mic.begin();
+    delay(900);
+  }
+  static int16_t tmp[8000];
+  if (!M5.Mic.record(tmp, 8000, 16000)) {
+    Serial.println("[jarvis] selftest samples=0");
+    return;
+  }
+  uint32_t t0 = millis();
+  while (M5.Mic.isRecording() && millis() - t0 < 1500) delay(10);
+  bool done = !M5.Mic.isRecording();
+  uint32_t rms = 0;
+  for (int i = 0; i < 8000; i += 8) rms += abs(tmp[i]);
+  rms /= 1000;
+  if (M5.Mic.isRunning()) M5.Mic.end();
+  Serial.printf("[jarvis] selftest samples=%d rms=%u\n", done ? 8000 : 0, (unsigned)rms);
+}
+
 static void drawApp() {
   if (settingsOpen) { drawSettings(); return; }
   switch (app) {
@@ -1515,6 +1756,7 @@ static void drawApp() {
     case APP_DICE:  drawAll(); break;
     case APP_TOOLS: drawTools(); break;
     case APP_PLANE: drawPlaneOver(); break;
+    case APP_VOICE: drawVoice(); break;
   }
 }
 
@@ -1534,10 +1776,7 @@ static void enterApp(uint8_t idx) {
       drawMenu();
     }
   } else {
-    settingsOpen = true;
-    settingsReturn = APP_MENU;
-    drawSettings();
-    Serial.println("[dice] settings=1");
+    voiceEnter();
   }
   Serial.printf("[dice] app=%d\n", (int)app);
 }
@@ -2007,9 +2246,14 @@ static void handleSerial() {
       tool = (Tool)((tool + 1) % T_COUNT);
       toolEnter();
       Serial.printf("[dice] tool=%d\n", (int)tool);
-    } else {
+    } else if (app == APP_PLANE) {
       app = APP_MENU;
       menuSel = 2;
+      drawMenu();
+      Serial.println("[dice] app=0");
+    } else {
+      app = APP_MENU;
+      menuSel = 3;
       drawMenu();
       Serial.println("[dice] app=0");
     }
@@ -2108,6 +2352,31 @@ static void handleSerial() {
     Serial.printf("[dice] page=%d\n", boardPage);
   } else if (c == 'j' && !rolling) {
     shakeSelfTest();
+  } else if (c == 'V') {
+    voiceSelfTest();
+  } else if (c == 'a' && !rolling) {
+    // 调试：录 1.5s 并发送 WAV(PCM)
+    if (!M5.Mic.isRunning()) {
+      M5.Mic.setBufferReleaseCallback(nullptr, micReleaseCb);
+      M5.Mic.begin();
+      delay(900);
+    }
+    if (!micBuf) {
+      micBuf = (int16_t*)heap_caps_malloc(MIC_MAX * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      if (!micBuf) micBuf = (int16_t*)malloc(MIC_MAX * 2);
+    }
+    if (micBuf && M5.Mic.record(micBuf, MIC_CHUNK, 16000)
+        && M5.Mic.record(micBuf + MIC_CHUNK, MIC_CHUNK, 16000)) {
+      micActive = true;
+      micDone = 0;
+      uint32_t t0 = millis();
+      while (millis() - t0 < 1500) delay(10);
+      micActive = false;
+      size_t n = micDone;
+      Serial.printf("[jarvis] audio %u 16000\n", (unsigned)n);
+      Serial.write((const uint8_t*)micBuf, n * 2);
+      Serial.flush();
+    }
   } else if (c == 'i') {
     float ax, ay, az, gx, gy, gz;
     M5.Imu.getAccel(&ax, &ay, &az);
@@ -2118,52 +2387,36 @@ static void handleSerial() {
 
 static void bootAnimation() {
   M5.Lcd.setRotation(0);
-  M5.Lcd.fillScreen(0x0A0A0E);
-  for (int i = 0; i < 46; ++i)
-    M5.Lcd.drawPixel(random(PW), random(PH), (i & 1) ? 0x23232E : 0x16161E);
+  M5.Lcd.fillScreen(0x06060A);
+  for (int x = 0; x < PW; x += 8)
+    for (int y = 0; y < PH; y += 8)
+      M5.Lcd.drawPixel(x, y, 0x101018);
 
-  // 骰子落入（ease-out）
-  uint32_t t0 = millis();
-  int landY = 84;
-  while (true) {
-    uint32_t t = millis() - t0;
-    if (t >= 650) break;
-    float p = t / 650.0f;
-    float e = 1.0f - powf(1.0f - p, 3.0f);
-    int y = -28 + (int)((landY + 28) * e);
-    M5.Lcd.fillRect(0, 24, PW, 120, 0x0A0A0E);
-    drawDie(PW / 2, y, 44, 5, C_DIEB);
-    delay(14);
-  }
-  M5.Lcd.fillRect(0, 24, PW, 120, 0x0A0A0E);
-  drawDie(PW / 2, landY, 44, 5, C_DIEB);
-  if (soundOn) { M5.Speaker.tone(480, 50); delay(60); M5.Speaker.tone(760, 80); }
-
-  // 涟漪
-  for (int r = 28; r <= 62; r += 7) {
-    M5.Lcd.drawCircle(PW / 2, landY, r, 0x5A4526);
-    delay(22);
+  const char* logo = "JARVIS";
+  int x0 = (PW - pixelTextWidth(logo, 3)) / 2;
+  int y0 = 76;
+  char buf[8] = { 0 };
+  int n = 0;
+  for (const char* p = logo; *p; ++p) {
+    buf[n++] = *p;
+    buf[n] = 0;
+    drawPixelText(buf, x0, y0, 3, C_CYAN);
+    M5.Lcd.drawRect(0, 0, PW, PH, 0x102022);
+    if (soundOn) M5.Speaker.tone(520 + n * 120, 18);
+    delay(110);
   }
 
-  // 标题打字机
-  const char* title = "聚会盒子";
-  M5.Lcd.fillRect(0, 118, PW, 70, 0x0A0A0E);
-  int x = (PW - cnTextWidth(title, true)) / 2;
-  const uint8_t* tp = (const uint8_t*)title;
-  while (*tp) {
-    uint32_t cp;
-    int n = utf8Decode(tp, &cp);
-    M5.Lcd.startWrite();
-    x += drawGlyph(x, 126, cp, C_GOLD, true);
-    M5.Lcd.endWrite();
-    if (soundOn) M5.Speaker.tone(1300, 12);
-    delay(90);
-    tp += n;
+  // 扫描线
+  int wmax = pixelTextWidth(logo, 3);
+  for (int w = 0; w <= wmax; w += 8) {
+    M5.Lcd.fillRect(x0, y0 + 7 * 3 + 8, w, 2, 0xFD20);
+    delay(18);
   }
-  if (soundOn) { M5.Speaker.tone(988, 70); delay(90); M5.Speaker.tone(1319, 120); }
+  if (soundOn) { M5.Speaker.tone(988, 60); delay(80); M5.Speaker.tone(1319, 90); }
   delay(120);
-  cnDrawCenterAt(PW / 2, 160, "STICKS3 PARTY", 0x8A8A96, false);
-  delay(600);
+
+  cnDrawCenterAt(PW / 2, 122, "SYSTEM ONLINE", 0x8A8A96, false);
+  delay(700);
 }
 
 void setup() {
@@ -2186,7 +2439,7 @@ void setup() {
   loadState();
   applyVolume();
 
-  Serial.printf("[dice] boot ok v3.2 board=%d players=%d cur=%d vol=%d snd=%d vc=%d\n",
+  Serial.printf("[dice] boot ok v3.3 board=%d players=%d cur=%d vol=%d snd=%d vc=%d\n",
                 (int)M5.getBoard(), playerCount, curPlayer, volumePct,
                 soundOn ? 1 : 0, voiceOn ? 1 : 0);
 
@@ -2210,6 +2463,10 @@ void setup() {
 void loop() {
   M5.update();
   handleSerial();
+
+  static App prevApp = APP_MENU;
+  if (prevApp == APP_VOICE && app != APP_VOICE) voiceExit();
+  prevApp = app;
 
   static uint32_t lastBeat = 0;
   if (millis() - lastBeat > 5000) {
@@ -2249,7 +2506,7 @@ void loop() {
       } else {
         App prev = app;
         app = APP_MENU;
-        menuSel = (prev == APP_DICE) ? 0 : (prev == APP_TOOLS ? 1 : 2);
+        menuSel = (prev == APP_DICE) ? 0 : (prev == APP_TOOLS ? 1 : (prev == APP_PLANE ? 2 : 3));
         drawMenu();
       }
     }
@@ -2269,9 +2526,13 @@ void loop() {
           tool = (Tool)((tool + 1) % T_COUNT);
           sfxClick();
           toolEnter();
-        } else {
+        } else if (app == APP_PLANE) {
           app = APP_MENU;
           menuSel = 2;
+          drawMenu();
+        } else {
+          app = APP_MENU;
+          menuSel = 3;
           drawMenu();
         }
       }
@@ -2301,6 +2562,13 @@ void loop() {
     }
     delay(10);
     return;
+  }
+
+  // 语音录音刷新（电平/计时，6 秒自动停止）
+  if (!rolling && app == APP_VOICE && voiceRec && millis() - voiceLastDraw > 100) {
+    voiceLastDraw = millis();
+    drawVoice();
+    if (millis() - voiceStartMs > 5900) voiceStop();
   }
 
   // 工具运行态刷新
@@ -2404,6 +2672,9 @@ void loop() {
           drawMenu();
         }
       }
+    } else if (app == APP_VOICE) {
+      if (M5.BtnA.wasPressed()) voiceStart();
+      if (M5.BtnA.wasReleased()) voiceStop();
     }
   }
 
