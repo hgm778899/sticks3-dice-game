@@ -9,6 +9,7 @@
   python3 tools/voice_bridge.py --file x.wav    # 只转写已有音频
 """
 import argparse
+import array
 import glob
 import os
 import shutil
@@ -40,7 +41,9 @@ def transcribe(wav_path, model):
         print("⚠️  模型不存在：%s" % model)
         print("   下载：curl -L -o %s https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin" % model)
         return None
-    r = subprocess.run([exe, "-m", model, "-f", wav_path, "-l", "zh", "-nt", "-np"],
+    r = subprocess.run([exe, "-m", model, "-f", wav_path, "-l", "zh",
+                        "--prompt", "以下是普通话的句子。",
+                        "-nt", "-np"],
                        capture_output=True, text=True)
     if r.returncode != 0:
         print("⚠️  whisper 失败：%s" % (r.stderr[-300:]))
@@ -54,13 +57,13 @@ def transcribe(wav_path, model):
     return text or None
 
 
-def run_opencode(text):
+def run_opencode(text, cwd=None):
     exe = shutil.which("opencode")
     if not exe:
         print("⚠️  未找到 opencode CLI")
         return
     print("🤖 opencode run %r" % text)
-    subprocess.run([exe, "run", text])
+    subprocess.run([exe, "run", text], cwd=cwd)
 
 
 def listen(args):
@@ -77,8 +80,18 @@ def listen(args):
     os.makedirs(args.outdir, exist_ok=True)
     ser = serial.Serial(port, 115200, timeout=0.2)
     print("🎙  监听 %s —— 在设备上进入「语音输入」，按住 A 说话" % port)
+    print("    （设备屏幕会显示「电脑已连接」）")
 
+    last_hi = 0.0
     while True:
+        now = time.time()
+        if now - last_hi > 2.0:            # 心跳握手，让设备显示已连接
+            last_hi = now
+            try:
+                ser.write(b"[host] hi\n")
+                ser.flush()
+            except Exception:
+                pass
         line = ser.readline().decode("utf-8", "replace").strip()
         if not line:
             continue
@@ -88,6 +101,11 @@ def listen(args):
         if not line.startswith("[voice] audio"):
             continue
 
+        try:
+            ser.write(b"[ack]\n")          # 告诉设备：已收到，转写中
+            ser.flush()
+        except Exception:
+            pass
         parts = line.split()
         samples = int(parts[2])
         rate = int(parts[3])
@@ -101,6 +119,21 @@ def listen(args):
         if len(data) < need:
             print("⚠️  音频不完整 %d/%d bytes" % (len(data), need))
             continue
+
+        # 音量归一化：录音偏小时自动放大，提升识别率
+        try:
+            pcm = array.array("h")
+            pcm.frombytes(bytes(data))
+            peak = max((abs(v) for v in pcm), default=0)
+            if 0 < peak < 12000:
+                gain = min(4.0, 20000.0 / peak)
+                for i in range(len(pcm)):
+                    v = int(pcm[i] * gain)
+                    pcm[i] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
+                data = pcm.tobytes()
+                print("🔊 音量归一化 x%.2f" % gain)
+        except Exception:
+            pass
 
         path = os.path.join(args.outdir, time.strftime("voice_%Y%m%d_%H%M%S.wav"))
         with wave.open(path, "wb") as w:
@@ -118,8 +151,14 @@ def listen(args):
                 ser.flush()
             except Exception:
                 pass
+            if not args.no_copy:
+                try:
+                    subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=False)
+                    print("📋 已复制到剪贴板，可直接粘贴到 opencode")
+                except Exception:
+                    pass
             if args.run:
-                run_opencode(text)
+                run_opencode(text, args.dir)
         else:
             print("（未转写 / 空音频）")
 
@@ -135,6 +174,8 @@ def main():
     ap.add_argument("--outdir", default=os.path.join(ROOT, "voice_clips"))
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--run", action="store_true", help='转写后执行 opencode run "<文本>"')
+    ap.add_argument("--dir", default=None, help="opencode run 的工作目录（默认当前目录）")
+    ap.add_argument("--no-copy", action="store_true", help="不自动复制到剪贴板")
     ap.add_argument("--file", default=None, help="只转写已有 wav 文件")
     args = ap.parse_args()
 

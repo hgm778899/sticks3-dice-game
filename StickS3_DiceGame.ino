@@ -1,6 +1,6 @@
 /*
  * ─────────────────────────────────────────────────────────────
- *  StickS3 骰子喝酒 · v3.11
+ *  StickS3 骰子喝酒 · v3.12
  * ─────────────────────────────────────────────────────────────
  *
  *  硬件 : M5Stack StickS3 (K150)
@@ -15,7 +15,7 @@
  *    · A+B 组合键 跳过当前玩家
  *    · B键短按  切换模式 / B键长按 设置（人数、音量、音效、播报）
  *
- *  v3.11 新增 :
+ *  v3.12 新增 :
  *    · 语音播报：预录中文片段拼接（玩家/口数/酒种/特殊结果），离线即时
  *    · 设置页增加「播报」开关，音量统一控制，掉电保存
  *
@@ -1907,6 +1907,8 @@ static size_t voiceSentSamples = 0;
 static uint32_t voiceLastDraw = 0;
 static char voiceText[96] = "";
 static uint32_t voiceTextAt = 0;
+static uint32_t hostSeenMs = 0;
+static bool voiceWaiting = false;
 
 static void micReleaseCb(void*, void*, size_t len) {
   if (!micActive) return;
@@ -1942,11 +1944,16 @@ static void drawVoice() {
   drawMicIcon(53, 42, voiceRec ? 0xFF4040 : 0xFD20);
 
   char b[24];
+  bool hostOn = hostSeenMs && (millis() - hostSeenMs < 5000);
   if (voiceRec) {
     snprintf(b, sizeof(b), "录音 %.1fs", (millis() - voiceStartMs) / 1000.0f);
     cnDrawCenterAt(PW / 2, 78, b, 0xFF6060, false);
   } else if (millis() < voiceWarmUntil) {
     cnDrawCenterAt(PW / 2, 78, "麦克风预热", C_DIM, false);
+  } else if (voiceWaiting) {
+    cnDrawCenterAt(PW / 2, 78, "转写中…", 0xFDCB60, false);
+  } else if (voiceText[0] && millis() - voiceTextAt < 8000) {
+    cnDrawCenterAt(PW / 2, 78, "识别完成", 0x39E75F, false);
   } else if (voiceSentMs && millis() - voiceSentMs < 4000) {
     snprintf(b, sizeof(b), "已发送 %.1fs", voiceSentSamples / 16000.0f);
     cnDrawCenterAt(PW / 2, 78, b, C_GREEN, false);
@@ -1977,7 +1984,11 @@ static void drawVoice() {
   M5.Lcd.fillRect(8, 166, PW - 16, 1, 0x1C1C24);
   cnDrawCenterAt(PW / 2, 170, "按住A录音", C_TEXT, false);
   cnDrawCenterAt(PW / 2, 188, "松开A发送", 0x9A9AA6, false);
-  cnDrawCenterAt(PW / 2, 214, "B返回菜单", 0x555566, false);
+  cnDrawCenterAt(PW / 2, 204,
+                 hostOn ? "电脑已连接" : "电脑未连接",
+                 hostOn ? 0x39E75F : 0xFDA060, false);
+  cnDrawCenterAt(PW / 2, 222, hostOn ? "B返回菜单" : "运行 voice_bridge.py",
+                 hostOn ? 0x555566 : 0x6A7280, false);
 }
 
 static void voiceEnter() {
@@ -2005,6 +2016,7 @@ static void voiceStart() {
   if (ok) ok = M5.Mic.record(micBuf + MIC_CHUNK, MIC_CHUNK, 16000);
   if (!ok) { micActive = false; return; }
   voiceRec = true;
+  voiceWaiting = false;
   voiceText[0] = 0;
   voiceStartMs = millis();
   voiceLastDraw = 0;
@@ -2019,6 +2031,7 @@ static void voiceStop() {
   size_t n = micDone;
   voiceSentSamples = n;
   voiceSentMs = millis();
+  voiceWaiting = true;
   if (soundOn) M5.Speaker.tone(800, 40);
   if (n > 1600) {
     Serial.printf("[voice] audio %u %u\n", (unsigned)n, 16000);
@@ -2541,12 +2554,21 @@ static void handleSerial() {
       if (ch != '\r') line[n++] = (char)ch;
     }
     line[n] = 0;
+    if (strncmp(line, "[host]", 6) == 0 || strncmp(line, "[ack]", 5) == 0) {
+      hostSeenMs = millis();
+      if (strncmp(line, "[ack]", 5) == 0) voiceWaiting = true;
+      drawVoice();
+      if (strncmp(line, "[host]", 6) == 0) Serial.println("[voice] hello");
+      return;
+    }
     if (strncmp(line, "[text]", 6) == 0) {
       const char* t = line + 6;
       while (*t == ' ') ++t;
       strncpy(voiceText, t, sizeof(voiceText) - 1);
       voiceText[sizeof(voiceText) - 1] = 0;
       voiceTextAt = millis();
+      voiceWaiting = false;
+      hostSeenMs = millis();
       drawVoice();
       Serial.println("[voice] text ok");
     }
@@ -2823,7 +2845,7 @@ void setup() {
   loadState();
   applyVolume();
 
-  Serial.printf("[dice] boot ok v3.11 board=%d players=%d cur=%d vol=%d snd=%d vc=%d\n",
+  Serial.printf("[dice] boot ok v3.12 board=%d players=%d cur=%d vol=%d snd=%d vc=%d\n",
                 (int)M5.getBoard(), playerCount, curPlayer, volumePct,
                 soundOn ? 1 : 0, voiceOn ? 1 : 0);
 
