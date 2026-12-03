@@ -1,0 +1,12 @@
+# build artifacts
+build/
+.pio/
+*.bin
+*.elf
+*.map
+
+# OS / IDE
+.DS_Store
+.vscode/
+__pycache__/
+*.pyc
