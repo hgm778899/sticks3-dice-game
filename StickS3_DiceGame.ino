@@ -1,6 +1,6 @@
 /*
  * ─────────────────────────────────────────────────────────────
- *  StickS3 骰子喝酒 · v3.12
+ *  StickS3 骰子喝酒 · v3.13
  * ─────────────────────────────────────────────────────────────
  *
  *  硬件 : M5Stack StickS3 (K150)
@@ -15,7 +15,7 @@
  *    · A+B 组合键 跳过当前玩家
  *    · B键短按  切换模式 / B键长按 设置（人数、音量、音效、播报）
  *
- *  v3.12 新增 :
+ *  v3.13 新增 :
  *    · 语音播报：预录中文片段拼接（玩家/口数/酒种/特殊结果），离线即时
  *    · 设置页增加「播报」开关，音量统一控制，掉电保存
  *
@@ -202,6 +202,20 @@ char verdict[48] = "";
 
 int battery = -1;
 uint32_t inputLockUntil = 0;
+
+// 简易时钟（主机同步 / 编译时间兜底）
+static uint8_t clockH = 0, clockM = 0;
+static uint32_t clockBaseMs = 0;
+static int32_t clockBaseMin = 0;
+static bool clockSyncedByHost = false;
+
+static void clockGet(uint8_t& h, uint8_t& m) {
+  int32_t mins = clockBaseMin + (int32_t)((millis() - clockBaseMs) / 60000UL);
+  mins %= (24 * 60);
+  if (mins < 0) mins += 24 * 60;
+  h = (uint8_t)(mins / 60);
+  m = (uint8_t)(mins % 60);
+}
 uint8_t pendingSfx = 0;
 bool bLongUsed = false;
 
@@ -928,7 +942,13 @@ static void drawMenu() {
   M5.Lcd.fillGradientRect(0, 0, PW, 34, 0x2945, 0x0000,
                           lgfx::v1::fill_style_t::vertical_linear);
   M5.Lcd.drawFastHLine(0, 33, PW, 0xFD20);
-  cnDraw(10, 6, "应用", 0xFFFFFF, true);
+  {
+    uint8_t hh, mm;
+    clockGet(hh, mm);
+    char tb[8];
+    snprintf(tb, sizeof(tb), "%02u:%02u", hh, mm);
+    cnDraw(10, 4, tb, clockSyncedByHost ? 0xFFFFFF : 0x9AA3B2, true);
+  }
   drawBatteryPortrait();
 
   for (int i = 0; i < 4; ++i) {
@@ -1987,7 +2007,7 @@ static void drawVoice() {
   cnDrawCenterAt(PW / 2, 204,
                  hostOn ? "电脑已连接" : "电脑未连接",
                  hostOn ? 0x39E75F : 0xFDA060, false);
-  cnDrawCenterAt(PW / 2, 222, hostOn ? "B返回菜单" : "运行 voice_bridge.py",
+  cnDrawCenterAt(PW / 2, 222, hostOn ? "B返回菜单" : "启动电脑端脚本",
                  hostOn ? 0x555566 : 0x6A7280, false);
 }
 
@@ -2542,8 +2562,8 @@ static void printState() {
 static void handleSerial() {
   if (!Serial.available()) return;
 
-  // 语音应用：接收主机回传的识别结果 [text] xxx
-  if (app == APP_VOICE && Serial.peek() == '[') {
+  // 主机下行指令（行协议）：[time]/[host]/[ack]/[text]
+  if (Serial.peek() == '[') {
     char line[104];
     int n = 0;
     uint32_t t0 = millis();
@@ -2554,10 +2574,23 @@ static void handleSerial() {
       if (ch != '\r') line[n++] = (char)ch;
     }
     line[n] = 0;
+    if (strncmp(line, "[time]", 6) == 0) {
+      int hh = 0, mm = 0;
+      if (sscanf(line + 6, " %d:%d", &hh, &mm) == 2 && hh >= 0 && hh < 24 && mm >= 0 && mm < 60) {
+        clockBaseMin = hh * 60 + mm;
+        clockBaseMs = millis();
+        clockSyncedByHost = true;
+        if (app == APP_MENU && !settingsOpen) drawMenu();
+        Serial.printf("[dice] time=%02d:%02d\n", hh, mm);
+      } else {
+        Serial.println("[dice] time=err");
+      }
+      return;
+    }
     if (strncmp(line, "[host]", 6) == 0 || strncmp(line, "[ack]", 5) == 0) {
       hostSeenMs = millis();
       if (strncmp(line, "[ack]", 5) == 0) voiceWaiting = true;
-      drawVoice();
+      if (app == APP_VOICE) drawVoice();
       if (strncmp(line, "[host]", 6) == 0) Serial.println("[voice] hello");
       return;
     }
@@ -2569,7 +2602,7 @@ static void handleSerial() {
       voiceTextAt = millis();
       voiceWaiting = false;
       hostSeenMs = millis();
-      drawVoice();
+      if (app == APP_VOICE) drawVoice();
       Serial.println("[voice] text ok");
     }
     return;
@@ -2845,7 +2878,7 @@ void setup() {
   loadState();
   applyVolume();
 
-  Serial.printf("[dice] boot ok v3.12 board=%d players=%d cur=%d vol=%d snd=%d vc=%d\n",
+  Serial.printf("[dice] boot ok v3.13 board=%d players=%d cur=%d vol=%d snd=%d vc=%d\n",
                 (int)M5.getBoard(), playerCount, curPlayer, volumePct,
                 soundOn ? 1 : 0, voiceOn ? 1 : 0);
 
@@ -2859,6 +2892,13 @@ void setup() {
 
   battery = M5.Power.getBatteryLevel();
 
+  {
+    const char* bt = __TIME__;   // "HH:MM:SS"
+    clockH = (bt[0] - '0') * 10 + (bt[1] - '0');
+    clockM = (bt[3] - '0') * 10 + (bt[4] - '0');
+    clockBaseMin = clockH * 60 + clockM;
+    clockBaseMs = millis();
+  }
   app = APP_MENU;
   menuSel = 0;
   drawMenu();

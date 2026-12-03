@@ -83,12 +83,20 @@ def listen(args):
     print("    （设备屏幕会显示「电脑已连接」）")
 
     last_hi = 0.0
+    last_time = 0.0
     while True:
         now = time.time()
         if now - last_hi > 2.0:            # 心跳握手，让设备显示已连接
             last_hi = now
             try:
                 ser.write(b"[host] hi\n")
+                ser.flush()
+            except Exception:
+                pass
+        if now - last_time > 30.0:         # 每 30 秒同步菜单时钟
+            last_time = now
+            try:
+                ser.write(("[time] %s\n" % time.strftime("%H:%M")).encode())
                 ser.flush()
             except Exception:
                 pass
