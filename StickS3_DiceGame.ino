@@ -1,6 +1,6 @@
 /*
  * ─────────────────────────────────────────────────────────────
- *  StickS3 骰子喝酒 · v3.4
+ *  StickS3 骰子喝酒 · v3.7
  * ─────────────────────────────────────────────────────────────
  *
  *  硬件 : M5Stack StickS3 (K150)
@@ -15,7 +15,7 @@
  *    · A+B 组合键 跳过当前玩家
  *    · B键短按  切换模式 / B键长按 设置（人数、音量、音效、播报）
  *
- *  v3.4 新增 :
+ *  v3.7 新增 :
  *    · 语音播报：预录中文片段拼接（玩家/口数/酒种/特殊结果），离线即时
  *    · 设置页增加「播报」开关，音量统一控制，掉电保存
  *
@@ -375,7 +375,55 @@ static void cnDrawWrapped(const char* s, int x, int y, int maxW, int lineH, uint
   M5.Lcd.endWrite();
 }
 
-/* ═════════════ 像素字体（5x7: J A R V I S） ═════════════ */
+/* ═════════════ 拟物绘制工具 ═════════════ */
+// 立体面板：投影 + 竖直渐变 + 顶部高光 / 底部暗边
+static void bevelPanel(int x, int y, int w, int h, int r,
+                       uint16_t top, uint16_t bottom, uint16_t light, uint16_t dark) {
+  M5.Lcd.fillRoundRect(x + 2, y + 3, w, h, r, 0x000000);
+  M5.Lcd.fillRoundRect(x, y, w, h, r, bottom);
+  M5.Lcd.fillGradientRect(x + 3, y + 3, w - 6, h - 6, top, bottom,
+                          lgfx::v1::fill_style_t::vertical_linear);
+  M5.Lcd.drawFastHLine(x + r, y + 1, w - 2 * r, light);
+  M5.Lcd.drawFastHLine(x + r, y + h - 2, w - 2 * r, dark);
+  M5.Lcd.drawRoundRect(x, y, w, h, r, dark);
+  M5.Lcd.drawRoundRect(x + 1, y + 1, w - 2, h - 2, r > 2 ? r - 1 : 1, light);
+}
+
+// 浮雕文字（深色阴影 + 亮字）
+static void cnDrawEmb(int x, int y, const char* s, uint16_t fg, uint16_t shadow, bool big) {
+  cnDraw(x, y + 1, s, shadow, big);
+  cnDraw(x, y, s, fg, big);
+}
+
+static void cnDrawCenterEmbAt(int cx, int y, const char* s, uint16_t fg, uint16_t shadow, bool big) {
+  int w = cnTextWidth(s, big);
+  cnDrawEmb(cx - w / 2, y, s, fg, shadow, big);
+}
+
+static void cnDrawRightEmb(int right, int y, const char* s, uint16_t fg, uint16_t shadow, bool big) {
+  int w = cnTextWidth(s, big);
+  cnDrawEmb(right - w, y, s, fg, shadow, big);
+}
+
+// 拉丝金属背景
+static void drawMetalBg(int w, int h, uint16_t top, uint16_t bottom, uint16_t line) {
+  M5.Lcd.fillGradientRect(0, 0, w, h, top, bottom,
+                          lgfx::v1::fill_style_t::vertical_linear);
+  for (int y = 4; y < h; y += 6)
+    M5.Lcd.drawFastHLine(0, y, w, line);
+}
+
+// 酒桌毛毡背景
+static void drawFeltBg(int w, int h) {
+  M5.Lcd.fillScreen(0x0A2A16);
+  for (int i = 0; i < 150; ++i) {
+    int x = random(w);
+    int y = random(h);
+    M5.Lcd.drawPixel(x, y, (i & 1) ? 0x0C331C : 0x071E0F);
+  }
+}
+
+/* ═════════════ 像素字体（5x7） ═════════════ */
 static const uint8_t PIXFONT[6][7] = {
   { 0b01111, 0b00001, 0b00001, 0b00001, 0b10001, 0b10001, 0b01110 },  // J
   { 0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001 },  // A
@@ -519,24 +567,34 @@ static void sayPending() {
 /* ═════════════ 骰子 / 图标 ═════════════ */
 static void drawDie(int cx, int cy, int size, uint8_t v, uint16_t border) {
   int r = size / 2;
-  M5.Lcd.fillRoundRect(cx - r + 2, cy - r + 3, size, size, 12, 0x10A2);
-  M5.Lcd.fillRoundRect(cx - r, cy - r, size, size, 12, C_FACE);
-  M5.Lcd.drawRoundRect(cx - r, cy - r, size, size, 12, border);
+  // 投影 + 暗侧边
+  M5.Lcd.fillRoundRect(cx - r + 3, cy - r + 4, size, size, 12, 0x041A0D);
+  M5.Lcd.fillRoundRect(cx - r, cy - r, size, size, 12, 0x9A8A66);
+  // 象牙面渐变 + 高光
+  M5.Lcd.fillGradientRect(cx - r + 2, cy - r + 2, size - 4, size - 4,
+                          0xFFF8E2, 0xE0CFA6,
+                          lgfx::v1::fill_style_t::vertical_linear);
+  M5.Lcd.drawRoundRect(cx - r, cy - r, size, size, 12, 0x6E5E3E);
+  M5.Lcd.drawFastHLine(cx - r + 8, cy - r + 1, size - 16, 0xFFFFFF);
 
   if (v == 0) {
-    cnDraw(cx - 6, cy - 12, "?", 0x2124, true);
+    cnDraw(cx - 6, cy - 12, "?", 0x3A2E18, true);
     return;
   }
 
   static const uint16_t PIPS[7] = { 0, 0x010, 0x101, 0x111, 0x145, 0x155, 0x16D };
-  uint16_t pipCol = (v == 1 || v == 4) ? 0xE000 : 0x0000;
+  uint16_t pipCol = (v == 1 || v == 4) ? 0xC000 : 0x1A1A1A;
   int o = size * 27 / 100;
   int pr = size / 12 + 1;
   for (int i = 0; i < 9; ++i) {
     if (!(PIPS[v] & (1 << i))) continue;
     int gx = (i % 3) - 1;
     int gy = (i / 3) - 1;
-    M5.Lcd.fillCircle(cx + gx * o, cy + gy * o, pr, pipCol);
+    int px = cx + gx * o;
+    int py = cy + gy * o;
+    M5.Lcd.fillCircle(px + 1, py + 1, pr, 0x8A7852);   // 凹影
+    M5.Lcd.fillCircle(px, py, pr, pipCol);
+    M5.Lcd.fillCircle(px - pr / 3, py - pr / 3, pr / 3, 0xFFF6E0);  // 光点
   }
 }
 
@@ -576,15 +634,17 @@ static void drawBattery() {
 }
 
 static void drawTopBarTitle(const char* title, int dots, int active) {
-  M5.Lcd.fillGradientRect(0, 0, SCR_W, 18, 0x2945, 0x0000,
+  M5.Lcd.fillGradientRect(0, 0, SCR_W, 18, 0x6B3A14, 0x2A1206,
                           lgfx::v1::fill_style_t::vertical_linear);
-  cnDraw(6, 1, title, C_TEXT, false);
+  M5.Lcd.drawFastHLine(0, 0, SCR_W, 0x9A5F2A);
+  M5.Lcd.drawFastHLine(0, 17, SCR_W, 0x140800);
+  cnDrawEmb(6, 1, title, 0xFFD98A, 0x140800, false);
   if (dots > 0) {
     int x0 = 104 - (dots - 1) * 5;
     for (int i = 0; i < dots; ++i) {
       int dx = x0 + i * 11;
-      if (i == active) M5.Lcd.fillCircle(dx, 9, 3, C_CYAN);
-      else M5.Lcd.fillCircle(dx, 9, 2, 0x4208);
+      if (i == active) M5.Lcd.fillCircle(dx, 9, 3, 0xFFD98A);
+      else M5.Lcd.fillCircle(dx, 9, 2, 0x4A2A10);
     }
   }
   drawBattery();
@@ -613,10 +673,10 @@ static void drawTurnLine() {
   if (mode == M_CARD) {
     if (hasCard) {
       snprintf(buf, sizeof(buf), "玩家%d 完成它", curPlayer + 1);
-      cnDrawCenter(18, buf, C_DIM, false);
+      cnDrawCenterEmbAt(120, 18, buf, 0xD8C9A4, 0x021007, false);
     } else {
       snprintf(buf, sizeof(buf), "轮到 玩家%d", curPlayer + 1);
-      cnDrawCenter(18, buf, C_CYAN, false);
+      cnDrawCenterEmbAt(120, 18, buf, 0x8FD7FF, 0x021007, false);
     }
     return;
   }
@@ -629,22 +689,22 @@ static void drawTurnLine() {
     int wm = cnTextWidth(mid, false);
     int wb = cnTextWidth(b, false);
     int x = (SCR_W - wa - wm - wb) / 2;
-    cnDraw(x, 18, a, C_CYAN, false);          // 左骰玩家
-    cnDraw(x + wa, 18, mid, C_DIM, false);
-    cnDraw(x + wa + wm, 18, b, C_RED, false); // 右骰玩家
+    cnDrawEmb(x, 18, a, 0x8FD7FF, 0x021007, false);
+    cnDraw(x + wa, 18, mid, 0xD8C9A4, false);
+    cnDrawEmb(x + wa + wm, 18, b, 0xFF9090, 0x021007, false);
     return;
   }
   if (hasRoll) {
     snprintf(buf, sizeof(buf), "玩家%d 累计%d口", curPlayer + 1, sips[curPlayer]);
-    cnDrawCenter(18, buf, C_DIM, false);
+    cnDrawCenterEmbAt(120, 18, buf, 0xD8C9A4, 0x021007, false);
   } else {
     snprintf(buf, sizeof(buf), "轮到 玩家%d", curPlayer + 1);
-    cnDrawCenter(18, buf, C_CYAN, false);
+    cnDrawCenterEmbAt(120, 18, buf, 0x8FD7FF, 0x021007, false);
   }
 }
 
 static void drawDiceZone() {
-  M5.Lcd.fillRect(0, 34, SCR_W, 66, C_BG);
+  M5.Lcd.fillRect(0, 34, SCR_W, 66, 0x0A2A16);
   uint8_t v1 = hasRoll ? die1 : 0;
   uint8_t v2 = hasRoll ? die2 : 0;
   uint16_t b1 = C_DIEB, b2 = C_DIEB;
@@ -662,58 +722,63 @@ static const char* cardText(bool truth, uint8_t idx) {
 }
 
 static void drawCardPanel() {
-  M5.Lcd.fillRect(0, 34, SCR_W, 66, C_BG);
-  uint16_t accent = hasCard ? (cardIsTruth ? C_TRUTH : C_DARE) : 0x39E7;
-  M5.Lcd.fillRoundRect(10, 37, 220, 60, 8, C_PANEL);
-  M5.Lcd.drawRoundRect(10, 37, 220, 60, 8, accent);
+  M5.Lcd.fillRect(0, 34, SCR_W, 66, 0x0A2A16);
+  uint16_t accent = hasCard ? (cardIsTruth ? C_TRUTH : C_DARE) : 0x8A7A55;
+  M5.Lcd.fillRoundRect(13, 40, 216, 58, 8, 0x06180D);
+  M5.Lcd.fillRoundRect(10, 37, 216, 58, 8, 0xD9C9A4);
+  M5.Lcd.fillGradientRect(12, 39, 212, 54, 0xFFFDF2, 0xEFE2C2,
+                          lgfx::v1::fill_style_t::vertical_linear);
+  M5.Lcd.drawRoundRect(10, 37, 216, 58, 8, 0x8A7A55);
+  M5.Lcd.fillRect(10, 37, 5, 58, accent);
   if (!hasCard) {
-    cnDrawCenterAt(120, 42, "摇一摇抽卡", C_DIM, false);
-    cnDrawCenterAt(120, 64, "?", C_GOLD, true);
+    cnDrawCenterAt(120, 46, "摇一摇抽卡", 0x6A5A3E, false);
+    cnDrawCenterAt(120, 66, "?", 0x8A6A2E, true);
     return;
   }
-  cnDrawWrapped(cardText(cardIsTruth, cardIdx), 22, 48, 200, 24, C_TEXT, false);
+  cnDrawWrapped(cardText(cardIsTruth, cardIdx), 24, 48, 196, 24, 0x2A2110, false);
 }
 
 static void drawBottom() {
-  M5.Lcd.fillRect(0, 100, SCR_W, SCR_H - 100, C_BG);
+  M5.Lcd.fillRect(0, 100, SCR_W, SCR_H - 100, 0x0A2A16);
+  bevelPanel(4, 102, SCR_W - 8, 30, 7, 0x3C2A14, 0x1A1006, 0x7A5A2E, 0x0A0500);
 
   if (mode == M_CARD) {
     if (!hasCard) {
-      cnDrawCenter(102, "摇一摇 或 按A", C_DIM, false);
-      cnDrawCenter(118, "A+B 跳过当前玩家", 0x632C, false);
+      cnDrawCenterEmbAt(120, 108, "摇一摇 或 按A", 0xE8D9B8, 0x0A0500, false);
       return;
     }
-    cnDraw(10, 104, cardIsTruth ? "真心话" : "大冒险",
-           cardIsTruth ? C_TRUTH : C_DARE, true);
-    cnDrawRight(234, 110, "按A换一张", C_DIM, false);
+    cnDrawEmb(12, 106, cardIsTruth ? "真心话" : "大冒险",
+              cardIsTruth ? 0x8FD7FF : 0xFFC46A, 0x0A0500, true);
+    cnDrawRightEmb(232, 109, "按A换一张", 0xB8A67E, 0x0A0500, false);
     return;
   }
 
   if (!hasRoll) {
-    cnDrawCenter(102, "摇一摇 或 按A", C_DIM, false);
-    cnDrawCenter(118, "A+B 跳过当前玩家", 0x632C, false);
+    cnDrawCenterEmbAt(120, 108, "摇一摇 或 按A", 0xE8D9B8, 0x0A0500, false);
     return;
   }
   int w = cnTextWidth(verdict, true);
   if (w > 196) {
-    cnDrawCenter(110, verdict, verdictColor, false);
+    cnDrawCenterEmbAt(120, 108, verdict, verdictColor, 0x0A0500, false);
   } else {
     drawIcon(8, 106, drinkKind);
-    cnDraw(42 + (192 - w) / 2, 105, verdict, verdictColor, true);
+    int x = 42 + (192 - w) / 2;
+    cnDrawEmb(x, 105, verdict, verdictColor, 0x0A0500, true);
   }
 }
 
 static void drawBoard() {
-  M5.Lcd.fillRect(0, 34, SCR_W, 101, C_BG);
+  M5.Lcd.fillRect(0, 34, SCR_W, 101, 0x0A2A16);
+  bevelPanel(4, 36, SCR_W - 8, 96, 8, 0x4A3A26, 0x24190E, 0x8A7450, 0x120B04);
 
   uint8_t pages = pageCount();
   if (boardPage >= pages) boardPage = 0;
   if (boardPage == pages - 1) {   // 图表页
-    cnDraw(10, 36, "近16轮 走势", C_DIM, false);
+    cnDrawEmb(14, 40, "近16轮 走势", 0xE0D0A8, 0x140B04, false);
     int base = 120;
-    M5.Lcd.drawFastHLine(10, base, 220, 0x39E7);
+    M5.Lcd.drawFastHLine(12, base, 216, 0x8A7450);
     if (histCount == 0) {
-      cnDrawCenter(80, "还没有记录", 0x632C, false);
+      cnDrawCenter(84, "还没有记录", 0x8A7450, false);
       return;
     }
     int start = (histHead - histCount + H_N) % H_N;
@@ -751,21 +816,21 @@ static void drawBoard() {
     if (idx >= playerCount) break;
     int p = ord[idx];
     int y = 36 + row * 24;
-    uint16_t tc = (p == curPlayer) ? C_CYAN : C_TEXT;
-    if (p == curPlayer) M5.Lcd.fillRoundRect(4, y - 1, 232, 22, 5, C_SEL);
+    uint16_t tc = (p == curPlayer) ? 0x8FD7FF : 0xF2E8D0;
+    if (p == curPlayer) M5.Lcd.fillRoundRect(8, y - 1, 224, 22, 5, 0x6A5334);
     char b[16];
     snprintf(b, sizeof(b), "%d", idx + 1);
-    cnDraw(10, y + 3, b, (idx == 0) ? C_GOLD : C_DIM, false);
+    cnDraw(12, y + 3, b, (idx == 0) ? 0xFFD98A : 0xB8A67E, false);
     snprintf(b, sizeof(b), "玩家%d", p + 1);
     cnDraw(30, y + 3, b, tc, false);
     snprintf(b, sizeof(b), "%d口", sips[p]);
-    cnDrawRight(230, y + 3, b, tc, false);
+    cnDrawRightEmb(226, y + 3, b, tc, 0x140B04, false);
   }
 }
 
 static void drawAll() {
   M5.Lcd.setRotation(1);
-  M5.Lcd.fillScreen(C_BG);
+  drawFeltBg(SCR_W, SCR_H);
   drawTopBar();
   drawTurnLine();
   if (mode == M_BOARD) { drawBoard(); return; }
@@ -776,10 +841,11 @@ static void drawAll() {
 
 static void drawSettings() {
   M5.Lcd.setRotation(0);
-  M5.Lcd.fillScreen(0x0A0A0E);
-  M5.Lcd.fillRect(0, 0, PW, 34, 0x111118);
-  M5.Lcd.fillRect(0, 34, PW, 2, 0xFD20);
-  cnDraw(10, 5, "设置", C_TEXT, true);
+  drawMetalBg(PW, PH, 0x232A36, 0x090B10, 0x141A24);
+
+  M5.Lcd.fillRect(0, 0, PW, 34, 0x10151F);
+  M5.Lcd.drawFastHLine(0, 33, PW, 0x40506B);
+  cnDrawEmb(10, 5, "设置", 0xF2F5FA, 0x000000, true);
 
   const char* labels[4] = { "玩家人数", "音量", "音效", "播报" };
   char vals[4][12];
@@ -791,15 +857,14 @@ static void drawSettings() {
     int y = 42 + i * 44;
     bool sel = (i == settingsItem);
     if (sel) {
-      M5.Lcd.fillRect(0, y, PW, 40, 0xFD20);
+      bevelPanel(6, y, PW - 12, 38, 8, 0xFFC46A, 0xC06A12, 0xFFE3A8, 0x6A3405);
     } else {
-      M5.Lcd.fillRect(0, y, PW, 40, 0x0F0F14);
-      M5.Lcd.drawFastHLine(0, y + 40, PW, 0x1A1A22);
+      bevelPanel(6, y, PW - 12, 38, 8, 0x39414F, 0x1A1F28, 0x5A6577, 0x080A0E);
     }
-    cnDraw(14, y + 12, labels[i], sel ? 0x000000 : C_TEXT, false);
-    cnDrawRight(120, y + 12, vals[i], sel ? 0x000000 : C_DIM, false);
+    cnDrawEmb(16, y + 11, labels[i], sel ? 0x1A0F02 : 0xE8EDF5, 0x000000, false);
+    cnDrawRightEmb(118, y + 11, vals[i], sel ? 0x1A0F02 : 0xB8C2D4, 0x000000, false);
   }
-  cnDrawCenterAt(PW / 2, 222, "A调 B换 长按返回", 0x77778A, false);
+  cnDrawCenterEmbAt(PW / 2, 222, "A调 B换 长按返回", 0x9AA6B8, 0x000000, false);
 }
 
 static void drawTestPage() {
@@ -815,7 +880,7 @@ static void drawTestPage() {
   M5.Lcd.drawRect(0, 0, SCR_W, SCR_H, C_GOLD);
 }
 
-/* ═════════════ 主菜单（手机桌面风） ═════════════ */
+/* ═════════════ 主菜单（手机桌面风 · 拟物图标） ═════════════ */
 static void drawBatteryPortrait() {
   int x = 112, y = 4;
   M5.Lcd.drawRect(x, y, 14, 8, 0x8A8A96);
@@ -831,73 +896,117 @@ static void drawBatteryPortrait() {
   }
 }
 
-static void drawAppGlyph(int i, int x, int y, uint16_t c) {
-  if (i == 0) {              // 骰子
-    M5.Lcd.drawRoundRect(x, y, 20, 20, 4, c);
-    M5.Lcd.fillRect(x + 4, y + 4, 3, 3, c);
-    M5.Lcd.fillRect(x + 13, y + 4, 3, 3, c);
-    M5.Lcd.fillRect(x + 8, y + 8, 3, 3, c);
-    M5.Lcd.fillRect(x + 4, y + 13, 3, 3, c);
-    M5.Lcd.fillRect(x + 13, y + 13, 3, 3, c);
-  } else if (i == 1) {       // 工具
-    M5.Lcd.fillRect(x + 2, y + 5, 5, 15, c);
-    M5.Lcd.fillRect(x + 9, y + 10, 5, 10, c);
-    M5.Lcd.fillRect(x + 16, y + 2, 5, 18, c);
-  } else if (i == 2) {       // 飞机
-    M5.Lcd.fillRect(x + 9, y + 2, 3, 16, c);
-    M5.Lcd.fillTriangle(x + 11, y + 2, x + 1, y + 15, x + 21, y + 15, c);
-    M5.Lcd.fillRect(x + 7, y + 16, 9, 3, c);
-  } else {                   // 麦克风
-    M5.Lcd.fillRoundRect(x + 6, y + 1, 8, 13, 4, c);
-    M5.Lcd.drawCircle(x + 10, y + 9, 8, c);
-    M5.Lcd.fillRect(x + 9, y + 16, 2, 4, c);
-    M5.Lcd.fillRect(x + 5, y + 19, 10, 2, c);
+// 带立体倒角的应用底板
+static void drawTile(int x, int y, uint16_t dark, uint16_t mid, uint16_t light) {
+  M5.Lcd.fillRoundRect(x, y, 44, 44, 12, dark);
+  M5.Lcd.fillRoundRect(x + 1, y + 1, 42, 41, 11, mid);
+  M5.Lcd.fillRoundRect(x + 3, y + 2, 38, 2, 1, light);
+}
+
+static void drawAppIcon(int i, int x, int y) {
+  if (i == 0) {   // 骰子：白面红点 + 投影
+    drawTile(x, y, 0x7800, 0xD8A0, 0xFFA0);
+    int dx = x + 10, dy = y + 11;
+    M5.Lcd.fillRoundRect(dx, dy, 24, 24, 6, 0x6320);
+    M5.Lcd.fillRoundRect(dx, dy, 22, 22, 6, 0xFFFF);
+    M5.Lcd.drawRoundRect(dx + 1, dy + 1, 20, 20, 5, 0xD69A);
+    int px[5] = { dx + 5, dx + 16, dx + 11, dx + 5, dx + 16 };
+    int py[5] = { dy + 5, dy + 5, dy + 11, dy + 16, dy + 16 };
+    for (int k = 0; k < 5; ++k) {
+      M5.Lcd.fillCircle(px[k] + 1, py[k] + 1, 3, 0xCE59);
+      M5.Lcd.fillCircle(px[k], py[k], 3, 0xC000);
+    }
+  } else if (i == 1) {   // 工具箱：金属提手 + 锁扣
+    drawTile(x, y, 0x0A60, 0x2BE0, 0x8FF0);
+    int tx = x + 8, ty = y + 16;
+    M5.Lcd.fillRoundRect(tx, ty, 28, 17, 4, 0x9A00);
+    M5.Lcd.fillRoundRect(tx, ty, 28, 15, 4, 0xEAC0);
+    M5.Lcd.fillRect(tx + 2, ty + 1, 24, 2, 0xFFC0);
+    M5.Lcd.drawRoundRect(tx + 7, ty - 6, 14, 9, 3, 0xDEFB);
+    M5.Lcd.fillRect(tx, ty + 6, 28, 2, 0xB400);
+    M5.Lcd.fillRect(tx + 12, ty + 5, 4, 5, 0xFD20);
+  } else if (i == 2) {   // 战机：白色小飞机 + 尾焰
+    drawTile(x, y, 0x0180, 0x2C5F, 0x7CB0);
+    int cx = x + 22, top = y + 10;
+    M5.Lcd.fillTriangle(cx, top, cx - 12, top + 17, cx + 12, top + 17, 0xE7FF);
+    M5.Lcd.fillTriangle(cx, top + 12, cx - 7, top + 26, cx + 7, top + 26, 0xFFFF);
+    M5.Lcd.fillRect(cx - 1, top + 4, 3, 23, 0xFFFFFF);
+    M5.Lcd.fillTriangle(cx - 2, top + 4, cx + 2, top + 4, cx, top - 2, 0xFFFFFF);
+    M5.Lcd.fillCircle(cx, top + 8, 2, 0x07FF);
+    M5.Lcd.fillRect(cx - 1, top + 27, 2, 3, 0xFD20);
+  } else {   // 麦克风：金属网罩 + 支架
+    drawTile(x, y, 0x4000, 0x821F, 0xC01F);
+    int mx = x + 16, my = y + 9;
+    M5.Lcd.fillRoundRect(mx, my, 12, 19, 6, 0x39E7);
+    M5.Lcd.fillRoundRect(mx + 1, my + 1, 10, 17, 5, 0xDEDB);
+    for (int k = 0; k < 6; ++k)
+      M5.Lcd.drawFastHLine(mx + 2, my + 3 + k * 2, 8, 0x9C93);
+    M5.Lcd.drawCircle(mx + 6, my + 16, 9, 0xB5B2);
+    M5.Lcd.fillRect(mx + 5, my + 25, 2, 4, 0xB5B2);
+    M5.Lcd.fillRect(mx - 2, my + 29, 16, 2, 0xB5B2);
   }
 }
 
 static void drawMenu() {
   M5.Lcd.setRotation(0);
-  M5.Lcd.fillGradientRect(0, 0, PW, PH, 0x141E33, 0x05060A,
-                          lgfx::v1::fill_style_t::vertical_linear);
-  for (int i = 0; i < 22; ++i)
-    M5.Lcd.drawPixel(random(PW), random(22, 196), 0x1C2638);
+  drawMetalBg(PW, PH, 0x1A2234, 0x05060A, 0x0D1320);
+  for (int i = 0; i < 14; ++i)
+    M5.Lcd.drawPixel(random(PW), random(24, 196), 0x223048);
 
-  // 状态栏
-  cnDraw(6, 1, "JARVIS", 0x8FD7FF, false);
+  // 状态栏：信号格 + 电量（拟物深色条）
+  M5.Lcd.fillRect(0, 0, PW, 20, 0x0B1220);
+  M5.Lcd.drawFastHLine(0, 19, PW, 0x3A4A66);
+  for (int i = 0; i < 4; ++i) {
+    int h = 3 + i * 2;
+    M5.Lcd.fillRect(7 + i * 4, 12 - h, 3, h, 0x8FD7FF);
+  }
   drawBatteryPortrait();
 
   static const char* names[4] = { "骰子喝酒", "工具包", "飞机大战", "语音输入" };
-  static const uint16_t colors[4] = { 0xFB40, 0x2BE0, 0x2C5F, 0xA81F };
   for (int i = 0; i < 4; ++i) {
-    int x = 16 + (i % 2) * 57;
-    int y = 46 + (i / 2) * 64;
+    int x = 16 + (i % 2) * 59;
+    int y = 46 + (i / 2) * 76;
     bool sel = (i == menuSel);
-    M5.Lcd.fillRoundRect(x, y, 46, 46, 11, colors[i]);
-    drawAppGlyph(i, x + 13, y + 13, 0xFFFFFF);
+    drawAppIcon(i, x, y);
     if (sel) {
-      M5.Lcd.drawRoundRect(x - 3, y - 3, 52, 52, 13, 0xFFFFFF);
-      M5.Lcd.drawRoundRect(x - 2, y - 2, 50, 50, 12, 0xFFFFFF);
+      M5.Lcd.drawRoundRect(x - 3, y - 3, 50, 50, 13, 0xFFFFFF);
+      M5.Lcd.drawRoundRect(x - 2, y - 2, 48, 48, 12, 0xFFFFFF);
     }
-    cnDrawCenterAt(x + 23, y + 50, names[i], sel ? 0xFFFFFF : 0xB8C0D0, false);
+    cnDrawCenterAt(x + 22, y + 48, names[i], sel ? 0xFFFFFF : 0xAEB6C8, false);
   }
 
-  // 页点
   for (int i = 0; i < 4; ++i) {
     int dx = 67 - 18 + i * 12;
-    if (i == menuSel) M5.Lcd.fillRoundRect(dx - 4, 206, 9, 4, 2, 0xFFFFFF);
-    else M5.Lcd.fillCircle(dx, 208, 2, 0x4A4F5E);
+    if (i == menuSel) M5.Lcd.fillRoundRect(dx - 4, 204, 9, 4, 2, 0xFFFFFF);
+    else M5.Lcd.fillCircle(dx, 206, 2, 0x4A4F5E);
   }
-  // Home 指示条
   M5.Lcd.fillRoundRect(67 - 24, 226, 48, 4, 2, 0x5A6070);
 }
 
-/* ═════════════ 工具包 ═════════════ */
+/* ═════════════ 工具包（拟物） ═════════════ */
 static uint32_t swElapsed() {
   return swAccum + (swRunning ? millis() - swStart : 0);
 }
 
+static void drawTools() {
+  M5.Lcd.setRotation(1);
+  drawMetalBg(SCR_W, SCR_H, 0x232A36, 0x090B10, 0x141A24);
+  drawTopBarTitle(TOOL_NAME[tool], T_COUNT, tool);
+  if (tool == T_SW) drawStopwatch();
+  else if (tool == T_LEVEL) drawLevel();
+  else drawMetronome();
+}
+
 static void drawStopwatch() {
-  M5.Lcd.fillRect(0, 18, SCR_W, SCR_H - 18, C_BG);
+  // 金属表壳 + 绿色 LCD
+  M5.Lcd.fillCircle(120, 68, 48, 0x070A0E);
+  M5.Lcd.fillCircle(120, 68, 46, 0x7A8494);
+  M5.Lcd.fillCircle(120, 68, 43, 0x2A3038);
+  M5.Lcd.fillCircle(120, 66, 38, 0xA8BE92);
+  M5.Lcd.fillCircle(120, 66, 36, 0xBACDA2);
+  M5.Lcd.drawCircle(120, 66, 37, 0x6A7C52);
+  M5.Lcd.drawFastHLine(100, 32, 40, 0xD8E6C4);      // 玻璃高光
+
   uint32_t ms = swElapsed();
   unsigned mins = (ms / 60000) % 100;
   unsigned secs = (ms / 1000) % 60;
@@ -905,9 +1014,9 @@ static void drawStopwatch() {
   char buf[20];
   snprintf(buf, sizeof(buf), "%02u:%02u.%u", mins, secs, tenth);
   M5.Lcd.setFont(&fonts::FreeSansBold24pt7b);
-  M5.Lcd.setTextColor(C_TEXT, C_BG);
+  M5.Lcd.setTextColor(0x16301C, 0xBACDA2);
   int w = M5.Lcd.textWidth(buf);
-  M5.Lcd.setCursor((SCR_W - w) / 2, 30);
+  M5.Lcd.setCursor((SCR_W - w) / 2, 46);
   M5.Lcd.print(buf);
 
   if (swLap) {
@@ -917,55 +1026,92 @@ static void drawStopwatch() {
   } else {
     snprintf(buf, sizeof(buf), "圈 --:--.-");
   }
-  cnDrawCenter(76, buf, C_GOLD, false);
+  cnDrawCenterAt(120, 80, buf, 0x2A4326, false);
+  M5.Lcd.fillCircle(120, 104, 3, swRunning ? 0x2E7D32 : 0x4A4F45);
 
-  M5.Lcd.fillCircle(120, 100, 4, swRunning ? C_GREEN : 0x632C);
-  cnDrawCenter(114, swRunning ? "A暂停 长按A计次" : "A开始 长按A清零", C_DIM, false);
+  cnDrawCenterEmbAt(120, 116, swRunning ? "A暂停 长按A计次" : "A开始 长按A清零",
+                    0xE8EDF5, 0x000000, false);
 }
 
 static void drawLevel() {
-  M5.Lcd.fillRect(0, 18, SCR_W, SCR_H - 18, C_BG);
   float ax = 0, ay = 0, az = 0;
   bool ok = M5.Imu.getAccel(&ax, &ay, &az);
   float dx = ax - lvBaseX;
   float dy = ay - lvBaseY;
-  int cx = 120, cy = 74, R = 32;
   bool level = ok && (fabsf(dx) < 0.04f && fabsf(dy) < 0.04f);
-  cnDrawCenter(20, level ? "水平" : "倾斜", level ? C_GREEN : C_DIM, false);
-  cnDrawRight(230, 20, "长按A校准", 0x632C, false);
-  M5.Lcd.drawCircle(cx, cy, R, 0x39E7);
-  M5.Lcd.drawCircle(cx, cy, R * 2 / 3, 0x2945);
-  M5.Lcd.drawFastHLine(cx - R, cy, R * 2, 0x2945);
-  M5.Lcd.drawFastVLine(cx, cy - R, R * 2, 0x2945);
+  cnDrawCenterEmbAt(120, 20, level ? "水平" : "倾斜",
+                    level ? 0x7DFF9A : 0xB8C2D4, 0x000000, false);
+  cnDrawRightEmb(232, 20, "长按A校准", 0x7A8698, 0x000000, false);
+
+  // 金属圈 + 玻璃腔
+  int cx = 120, cy = 76, R = 36;
+  M5.Lcd.fillCircle(cx, cy, R + 4, 0x070A0E);
+  M5.Lcd.fillCircle(cx, cy, R + 2, 0x7A8494);
+  M5.Lcd.fillCircle(cx, cy, R, 0x1A2228);
+  M5.Lcd.fillCircle(cx, cy, R - 2, 0x243A32);
+  M5.Lcd.drawCircle(cx, cy, R, 0x5E7A6A);
+  M5.Lcd.drawCircle(cx, cy, R * 2 / 3, 0x2E4A3E);
+  M5.Lcd.drawFastHLine(cx - R, cy, 2 * R, 0x2E4A3E);
+  M5.Lcd.drawFastVLine(cx, cy - R, 2 * R, 0x2E4A3E);
+  M5.Lcd.drawFastHLine(cx - 16, cy - R + 8, 20, 0x4A6A5A);   // 玻璃反光
+
   if (ok) {
     float px = cx + dx * 70.0f;
     float py = cy + dy * 70.0f;
     float d = sqrtf((px - cx) * (px - cx) + (py - cy) * (py - cy));
-    if (d > R - 8) {
-      px = cx + (px - cx) * (R - 8) / d;
-      py = cy + (py - cy) * (R - 8) / d;
+    if (d > R - 10) {
+      px = cx + (px - cx) * (R - 10) / d;
+      py = cy + (py - cy) * (R - 10) / d;
     }
-    M5.Lcd.fillCircle((int)px, (int)py, 7, level ? C_GREEN : C_GOLD);
+    uint16_t bc = level ? 0x39E75F : 0xFDCB60;
+    M5.Lcd.fillCircle((int)px + 1, (int)py + 2, 8, 0x0A1410);
+    M5.Lcd.fillCircle((int)px, (int)py, 8, bc);
+    M5.Lcd.fillCircle((int)px - 2, (int)py - 2, 3, 0xDFFFE8);
     float gx = asinf(fmaxf(-1.0f, fminf(1.0f, dx))) * 57.2958f;
     float gy = asinf(fmaxf(-1.0f, fminf(1.0f, dy))) * 57.2958f;
     char b[32];
     snprintf(b, sizeof(b), "X %.1f  Y %.1f 度", gx, gy);
-    cnDrawCenter(114, b, C_DIM, false);
+    cnDrawCenterEmbAt(120, 114, b, 0xE0D0A8, 0x000000, false);
   }
 }
 
 static void drawMetronome() {
-  M5.Lcd.fillRect(0, 18, SCR_W, SCR_H - 18, C_BG);
-  char buf[8];
-  snprintf(buf, sizeof(buf), "%d", bpm);
-  cnDrawCenter(32, buf, C_GOLD, true);
-  cnDrawCenter(62, "BPM", C_DIM, false);
+  // BPM 铭牌
+  char b[8];
+  snprintf(b, sizeof(b), "%d", bpm);
+  cnDrawCenterEmbAt(98, 21, b, 0xFFD98A, 0x140800, true);
+  cnDraw(120, 21, "BPM", 0x9AA6B8, false);
+
+  // 木质琴身（梯形 + 侧影）
+  M5.Lcd.fillTriangle(100, 38, 78, 116, 122, 116, 0x6B3A14);
+  M5.Lcd.fillTriangle(103, 38, 103, 116, 122, 116, 0x4A260B);
+  M5.Lcd.fillRect(97, 34, 7, 6, 0x2A1206);
+  M5.Lcd.drawLine(78, 116, 122, 116, 0x2A1206);
+
+  // 摆杆（随节拍左右摆动）
+  int ang = (beatIdx % 2) ? -1 : 1;
+  int tx = 100 + ang * 16;
+  M5.Lcd.drawLine(100, 44, tx, 92, 0xE8D9B8);
+  M5.Lcd.fillRect(tx - 2, 90, 5, 8, 0xFFD98A);
+
+  // 节拍点
   for (int i = 0; i < 4; ++i) {
-    int x = 96 + i * 16;
-    if (i == beatIdx) M5.Lcd.fillCircle(x, 88, 5, (i == 0) ? C_GOLD : C_CYAN);
-    else M5.Lcd.drawCircle(x, 88, 5, 0x4208);
+    int x = 92 + i * 12;
+    if (i == beatIdx) M5.Lcd.fillCircle(x, 104, 4, 0xFFD98A);
+    else M5.Lcd.drawCircle(x, 104, 3, 0x3A2A16);
   }
-  cnDrawCenter(108, "点按A测速 长按A重置", C_DIM, false);
+  cnDrawCenterEmbAt(120, 118, "点按A测速 长按A重置", 0xB8C2D4, 0x000000, false);
+}
+
+static void metronomeTick() {
+  uint32_t interval = 60000UL / bpm;
+  if (millis() - lastBeatMs >= interval) {
+    lastBeatMs = millis();
+    bool accent = (beatIdx == 0);
+    if (soundOn) M5.Speaker.tone(accent ? 1568 : 1047, accent ? 45 : 22);
+    drawMetronome();               // 高亮当前拍并摆动摆杆
+    beatIdx = (beatIdx + 1) % 4;
+  }
 }
 
 static void tapTempo() {
@@ -986,26 +1132,6 @@ static void tapTempo() {
   lastTapMs = now;
 }
 
-static void metronomeTick() {
-  uint32_t interval = 60000UL / bpm;
-  if (millis() - lastBeatMs >= interval) {
-    lastBeatMs = millis();
-    bool accent = (beatIdx == 0);
-    if (soundOn) M5.Speaker.tone(accent ? 1568 : 1047, accent ? 45 : 22);
-    drawMetronome();               // 高亮当前拍
-    beatIdx = (beatIdx + 1) % 4;
-  }
-}
-
-static void drawTools() {
-  M5.Lcd.setRotation(1);
-  M5.Lcd.fillScreen(C_BG);
-  drawTopBarTitle(TOOL_NAME[tool], T_COUNT, tool);
-  if (tool == T_SW) drawStopwatch();
-  else if (tool == T_LEVEL) drawLevel();
-  else drawMetronome();
-}
-
 static void toolEnter() {
   if (tool == T_METRO) {
     lastBeatMs = millis();
@@ -1013,6 +1139,7 @@ static void toolEnter() {
   }
   drawTools();
 }
+
 
 /* ═════════════ 飞机大战 v3（竖屏体感 · 暂停/BOSS） ═════════════ */
 static const int PLAY_Y = 206;
@@ -1190,11 +1317,13 @@ static void drawPlaneFrame(uint32_t now) {
     if (s.y > PH) { s.y = 20; s.x = random(0, PW); s.spd = random(1, 3); }
   }
 
-  // HUD
-  M5.Lcd.fillRect(0, 0, PW, 18, 0x0841);
+  // HUD（金属仪表条）
+  M5.Lcd.fillGradientRect(0, 0, PW, 18, 0x2A3038, 0x0E1218,
+                          lgfx::v1::fill_style_t::vertical_linear);
+  M5.Lcd.drawFastHLine(0, 17, PW, 0x4A5260);
   char b[24];
   snprintf(b, sizeof(b), "分数 %u", planeScore);
-  cnDraw(4, 1, b, C_TEXT, false);
+  cnDrawEmb(4, 1, b, 0xE8EDF5, 0x000000, false);
   for (int i = 0; i < planeLives; ++i) {
     int x = 126 - i * 12;
     M5.Lcd.fillTriangle(x, 5, x + 8, 9, x, 13, C_CYAN);
@@ -1277,6 +1406,10 @@ static void drawPlaneFrame(uint32_t now) {
 
   if (now < hitFlashUntil) M5.Lcd.drawRect(0, 0, PW, PH, 0xFF2020);
   if (now < goldFlashUntil) M5.Lcd.drawRect(0, 0, PW, PH, 0xFD20);
+
+  // 金属边框
+  M5.Lcd.drawRect(0, 0, PW, PH, 0x2A2F38);
+  M5.Lcd.drawRect(1, 1, PW - 2, PH - 2, 0x4A5260);
 }
 
 static void drawPauseOverlay() {
@@ -1763,30 +1896,29 @@ static void drawMicIcon(int x, int y, uint16_t c) {
 
 static void drawVoice() {
   M5.Lcd.setRotation(0);
-  M5.Lcd.fillScreen(0x06060A);
-  for (int x = 0; x < PW; x += 8)
-    for (int y = 0; y < PH; y += 8)
-      M5.Lcd.drawPixel(x, y, 0x101018);
+  drawMetalBg(PW, PH, 0x1E2738, 0x06070A, 0x0E1420);
+  M5.Lcd.fillRect(0, 0, PW, 34, 0x0E131C);
+  M5.Lcd.drawFastHLine(0, 33, PW, 0x40506B);
+  cnDrawEmb(10, 5, "语音输入", 0xF2F5FA, 0x000000, true);
 
-  drawPixelText("JARVIS", 10, 9, 2, C_CYAN);
-  M5.Lcd.fillRect(0, 30, PW, 2, 0xFD20);
-
-  drawMicIcon(53, 42, voiceRec ? 0xFF4040 : 0xFD20);
+  bevelPanel(42, 40, 51, 46, 9, 0x3A4354, 0x141A24, 0x6A7588, 0x05070A);
+  drawMicIcon(56, 48, voiceRec ? 0xFF4040 : 0xFFC46A);
 
   char b[24];
   if (voiceRec) {
     snprintf(b, sizeof(b), "录音 %.1fs", (millis() - voiceStartMs) / 1000.0f);
-    cnDrawCenterAt(PW / 2, 78, b, 0xFF6060, false);
+    cnDrawCenterEmbAt(PW / 2, 90, b, 0xFF9090, 0x000000, false);
   } else if (millis() < voiceWarmUntil) {
-    cnDrawCenterAt(PW / 2, 78, "麦克风预热", C_DIM, false);
+    cnDrawCenterEmbAt(PW / 2, 90, "麦克风预热", 0xB8C2D4, 0x000000, false);
   } else if (voiceSentMs && millis() - voiceSentMs < 4000) {
     snprintf(b, sizeof(b), "已发送 %.1fs", voiceSentSamples / 16000.0f);
-    cnDrawCenterAt(PW / 2, 78, b, C_GREEN, false);
+    cnDrawCenterEmbAt(PW / 2, 90, b, 0x39E75F, 0x000000, false);
   } else {
-    cnDrawCenterAt(PW / 2, 78, "按住A说话", C_TEXT, false);
+    cnDrawCenterEmbAt(PW / 2, 90, "按住A说话", 0xF2F5FA, 0x000000, false);
   }
 
-  M5.Lcd.drawRect(22, 98, 91, 10, 0x333344);
+  // 分段电平表
+  int lit = 0;
   if (voiceRec && micBuf) {
     size_t from = (micDone > MIC_CHUNK) ? micDone - MIC_CHUNK : 0;
     size_t n = micDone - from;
@@ -1794,18 +1926,27 @@ static void drawVoice() {
     size_t cnt = 0;
     for (size_t i = from; i < from + n; i += 16, ++cnt) rms += abs(micBuf[i]);
     rms = cnt ? rms / cnt : 0;
-    int w = (int)(rms / 25);
-    if (w > 87) w = 87;
-    M5.Lcd.fillRect(24, 100, w, 6, w > 60 ? 0xFF4040 : 0xFD20);
+    lit = (int)(rms / 300);
+    if (lit > 10) lit = 10;
+  }
+  for (int i = 0; i < 10; ++i) {
+    int x = 22 + i * 10;
+    if (i < lit) {
+      uint16_t c = (i < 7) ? 0x39E75F : (i < 9 ? 0xFDCB60 : 0xFF4040);
+      M5.Lcd.fillRoundRect(x, 112, 7, 10, 2, c);
+    } else {
+      M5.Lcd.fillRoundRect(x, 112, 7, 10, 2, 0x1A1F28);
+    }
   }
 
-  cnDrawCenterAt(PW / 2, 120, "录音发到电脑转写", 0x9A9AA6, false);
-  cnDrawCenterAt(PW / 2, 138, "结果直送 opencode", 0x777788, false);
-  M5.Lcd.fillRect(8, 158, PW - 16, 1, 0x1C1C24);
-  cnDrawCenterAt(PW / 2, 170, "按住A录音", C_TEXT, false);
-  cnDrawCenterAt(PW / 2, 188, "松开A发送", 0x9A9AA6, false);
-  cnDrawCenterAt(PW / 2, 214, "B返回菜单", 0x555566, false);
+  cnDrawCenterEmbAt(PW / 2, 132, "录音发到电脑转写", 0x9AA6B8, 0x000000, false);
+  cnDrawCenterEmbAt(PW / 2, 150, "结果直送 opencode", 0x7A8698, 0x000000, false);
+  M5.Lcd.fillRect(10, 170, PW - 20, 1, 0x2A3444);
+  cnDrawCenterEmbAt(PW / 2, 178, "按住A录音", 0xF2F5FA, 0x000000, false);
+  cnDrawCenterEmbAt(PW / 2, 196, "松开A发送", 0xB8C2D4, 0x000000, false);
+  cnDrawCenterEmbAt(PW / 2, 216, "B返回菜单", 0x7A8698, 0x000000, false);
 }
+
 
 static void voiceEnter() {
   app = APP_VOICE;
@@ -1847,7 +1988,7 @@ static void voiceStop() {
   voiceSentMs = millis();
   if (soundOn) M5.Speaker.tone(800, 40);
   if (n > 1600) {
-    Serial.printf("[jarvis] audio %u %u\n", (unsigned)n, 16000);
+    Serial.printf("[voice] audio %u %u\n", (unsigned)n, 16000);
     Serial.write((const uint8_t*)micBuf, n * 2);
     Serial.flush();
   }
@@ -1862,7 +2003,7 @@ static void voiceSelfTest() {
   }
   static int16_t tmp[8000];
   if (!M5.Mic.record(tmp, 8000, 16000)) {
-    Serial.println("[jarvis] selftest samples=0");
+    Serial.println("[voice] selftest samples=0");
     return;
   }
   uint32_t t0 = millis();
@@ -1872,7 +2013,7 @@ static void voiceSelfTest() {
   for (int i = 0; i < 8000; i += 8) rms += abs(tmp[i]);
   rms /= 1000;
   if (M5.Mic.isRunning()) M5.Mic.end();
-  Serial.printf("[jarvis] selftest samples=%d rms=%u\n", done ? 8000 : 0, (unsigned)rms);
+  Serial.printf("[voice] selftest samples=%d rms=%u\n", done ? 8000 : 0, (unsigned)rms);
 }
 
 static void drawApp() {
@@ -2029,7 +2170,7 @@ static void confettiBurst() {
 static void rollAnimation() {
   static const uint8_t delays[10] = { 45, 50, 55, 65, 75, 90, 110, 140, 175, 220 };
   for (int i = 0; i < 10; ++i) {
-    M5.Lcd.fillRect(0, 34, SCR_W, 66, C_BG);
+    M5.Lcd.fillRect(0, 34, SCR_W, 66, 0x0A2A16);
     int j1 = (int)random(-3, 4);
     int j2 = (int)random(-3, 4);
     drawDie(76 + j1, DIE_Y + j2, DIE_SIZE, random(1, 7), C_DIEB);
@@ -2499,7 +2640,7 @@ static void handleSerial() {
       while (millis() - t0 < 1500) delay(10);
       micActive = false;
       size_t n = micDone;
-      Serial.printf("[jarvis] audio %u 16000\n", (unsigned)n);
+      Serial.printf("[voice] audio %u 16000\n", (unsigned)n);
       Serial.write((const uint8_t*)micBuf, n * 2);
       Serial.flush();
     }
@@ -2511,37 +2652,71 @@ static void handleSerial() {
   }
 }
 
+static void drawHandShape(int tipX, int tipY, int dir, uint16_t c) {
+  struct Part { int8_t lx, ly; uint8_t w, h, r; };
+  static const Part parts[] = {
+    { -62,   2, 24, 16, 3 },   // 前臂
+    { -38,  -5, 16, 28, 6 },   // 手掌
+    { -36, -16,  9, 15, 4 },   // 拇指
+    { -26,   4, 16,  5, 2 },   // 蜷指 1
+    { -26,  10, 16,  5, 2 },   // 蜷指 2
+    { -26,  16, 14,  5, 2 },   // 蜷指 3
+    { -26,  -3, 26,  6, 3 },   // 食指
+  };
+  for (auto& p : parts) {
+    int x = (dir > 0) ? tipX + p.lx : tipX - p.lx - p.w;
+    M5.Lcd.fillRoundRect(x, tipY + p.ly, p.w, p.h, p.r, c);
+  }
+}
+
+// 诺基亚风格「牵手」开机动画（竖屏）
 static void bootAnimation() {
+  const uint16_t BG = 0xEF7E;      // 浅灰白
+  const uint16_t NAVY = 0x094B;    // 深海军蓝
+  const uint16_t NBLUE = 0x02B4;   // 诺基亚蓝
   M5.Lcd.setRotation(0);
-  M5.Lcd.fillScreen(0x06060A);
-  for (int x = 0; x < PW; x += 8)
-    for (int y = 0; y < PH; y += 8)
-      M5.Lcd.drawPixel(x, y, 0x101018);
+  M5.Lcd.fillScreen(BG);
 
-  const char* logo = "JARVIS";
-  int x0 = (PW - pixelTextWidth(logo, 3)) / 2;
-  int y0 = 76;
-  char buf[8] = { 0 };
-  int n = 0;
-  for (const char* p = logo; *p; ++p) {
-    buf[n++] = *p;
-    buf[n] = 0;
-    drawPixelText(buf, x0, y0, 3, C_CYAN);
-    M5.Lcd.drawRect(0, 0, PW, PH, 0x102022);
-    if (soundOn) M5.Speaker.tone(520 + n * 120, 18);
-    delay(110);
+  // 双手从两侧靠拢
+  uint32_t t0 = millis();
+  while (true) {
+    uint32_t t = millis() - t0;
+    if (t >= 850) break;
+    float p = t / 850.0f;
+    float e = 1.0f - powf(1.0f - p, 3.0f);
+    int lt = -24 + (int)((67 + 24) * e);
+    int rt = 160 - (int)((160 - 68) * e);
+    int bob = (int)(sinf(p * 9.4f) * 2.0f);
+    M5.Lcd.fillScreen(BG);
+    drawHandShape(lt, 110 + bob, +1, NAVY);
+    drawHandShape(rt, 110 - bob, -1, NAVY);
+    delay(16);
   }
 
-  // 扫描线
-  int wmax = pixelTextWidth(logo, 3);
-  for (int w = 0; w <= wmax; w += 8) {
-    M5.Lcd.fillRect(x0, y0 + 7 * 3 + 8, w, 2, 0xFD20);
-    delay(18);
+  // 指尖相触 + 火花涟漪
+  for (int i = 0; i < 8; ++i) {
+    M5.Lcd.fillScreen(BG);
+    drawHandShape(67, 110, +1, NAVY);
+    drawHandShape(68, 110, -1, NAVY);
+    if (i < 4) {
+      int r = 2 + i * 2;
+      M5.Lcd.drawCircle(67, 110, r, NBLUE);
+      M5.Lcd.fillCircle(67, 110, 2, NBLUE);
+    }
+    delay(45);
   }
-  if (soundOn) { M5.Speaker.tone(988, 60); delay(80); M5.Speaker.tone(1319, 90); }
+  if (soundOn) {
+    M5.Speaker.tone(660, 60); delay(70);
+    M5.Speaker.tone(880, 90);
+  }
   delay(120);
 
-  cnDrawCenterAt(PW / 2, 122, "SYSTEM ONLINE", 0x8A8A96, false);
+  // 连接成功
+  cnDrawCenterAt(PW / 2, 166, "已连接", NBLUE, true);
+  if (soundOn) {
+    M5.Speaker.tone(988, 60); delay(80);
+    M5.Speaker.tone(1319, 90);
+  }
   delay(700);
 }
 
@@ -2565,7 +2740,7 @@ void setup() {
   loadState();
   applyVolume();
 
-  Serial.printf("[dice] boot ok v3.4 board=%d players=%d cur=%d vol=%d snd=%d vc=%d\n",
+  Serial.printf("[dice] boot ok v3.7 board=%d players=%d cur=%d vol=%d snd=%d vc=%d\n",
                 (int)M5.getBoard(), playerCount, curPlayer, volumePct,
                 soundOn ? 1 : 0, voiceOn ? 1 : 0);
 

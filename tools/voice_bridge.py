@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""贾维斯语音桥：StickS3 录音 -> WAV -> whisper.cpp 转写 -> (可选) opencode
+"""语音桥：StickS3 录音 -> WAV -> whisper.cpp 转写 -> (可选) opencode
 
 用法:
-  python3 tools/jarvis.py                 # 监听设备，每次录音自动保存+转写
-  python3 tools/jarvis.py --run           # 转写后直接 `opencode run "<文本>"`
-  python3 tools/jarvis.py --once          # 收到一段就退出
-  python3 tools/jarvis.py --file x.wav    # 只转写已有音频
+  python3 tools/voice_bridge.py                 # 监听设备，每次录音自动保存+转写
+  python3 tools/voice_bridge.py --run           # 转写后直接 `opencode run "<文本>"`
+  python3 tools/voice_bridge.py --once          # 收到一段就退出
+  python3 tools/voice_bridge.py --file x.wav    # 只转写已有音频
 """
 import argparse
 import glob
@@ -82,10 +82,10 @@ def listen(args):
         line = ser.readline().decode("utf-8", "replace").strip()
         if not line:
             continue
-        if line.startswith("[jarvis] selftest"):
+        if line.startswith("[voice] selftest"):
             print(line)
             continue
-        if not line.startswith("[jarvis] audio"):
+        if not line.startswith("[voice] audio"):
             continue
 
         parts = line.split()
@@ -127,7 +127,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", default=None)
     ap.add_argument("--model", default=os.path.expanduser("~/.cache/whisper/ggml-base.bin"))
-    ap.add_argument("--outdir", default=os.path.join(ROOT, "jarvis_voice"))
+    ap.add_argument("--outdir", default=os.path.join(ROOT, "voice_clips"))
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--run", action="store_true", help='转写后执行 opencode run "<文本>"')
     ap.add_argument("--file", default=None, help="只转写已有 wav 文件")

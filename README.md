@@ -1,26 +1,28 @@
-# 🤖 JARVIS · StickS3 聚会小游戏 v3.4
+# 🎲 StickS3 聚会盒子 v3.7
 
-M5Stack **StickS3 (K150)** 上的多功能聚会盒子：骰子喝酒、体感飞机大战、工具包、**语音控制 opencode**。
+M5Stack **StickS3 (K150)** 上的多功能聚会设备：骰子喝酒、体感飞机大战、工具包、**语音控制 opencode**。
 
-> ✅ v3.4 已烧录，回归测试 42 项全过。
+> ✅ v3.7 已编译；回归测试 42 项（烧录后验证）。
 
 ---
 
-## 🆕 v3.4 新增
+## 🆕 v3.7 变更
 
-- 📱 **手机桌面风主菜单（竖屏）**：渐变壁纸、状态栏（JARVIS + 电量）、2×2 彩色圆角应用图标（骰子/工具/飞机/语音）、图标下方名称、页点 + Home 指示条；选中白色双线描边
-- ✈️ **飞机大战 v4**：
-  - **武器等级**：击杀累积 40 分升 1 级（Lv1 单发 → Lv2 双发 → Lv3 三发），受击降回 Lv1，屏幕显示 Lv
-  - **粒子爆炸**：击毁敌机/BOSS/被击中都有火花粒子
-  - **BOSS 预警**：刷 BOSS 前闪烁 WARNING + 警报音
-  - **BOSS 三套弹幕轮换**：五向扇 / 瞄准三连 / 七向扇
-  - 受击红框闪屏、BOSS 击破金框闪屏
-- ⚙️ **设置留在飞机大战**：暂停 → 长按 A 进设置（A调整 B换项 长按B返回）
-- 🎙 语音链路实测通过：设备录音 1.5s → WAV 落盘 → whisper 转写（自动转简体）→ `opencode run`
+- 🎨 **全局拟物仿真风格**：
+  - 主菜单：手机桌面布局（状态栏信号+电量、2×2 拟物图标：立体骰子/金属工具箱/白色战机/金属麦克风、选中白色双线框、页点 + Home 条）
+  - 骰子：绿色毛毡桌面、木纹顶栏、象牙渐变立体骰子（凹影/光点）、黄铜浮雕判决板、纸卡牌
+  - 工具：金属表壳绿色 LCD 秒表、金属圈玻璃水平仪、木质节拍器（摆杆随节拍摆动）
+  - 飞机大战：金属仪表 HUD + 机身金属边框
+  - 设置/语音：拉丝金属面板 + 浮雕文字
+- 🚫 **移除品牌字样**：开机、菜单、语音页不再出现该名称
+- 📴 开机动画：**诺基亚牵手**（浅色 LCD、双手靠拢、指尖火花、显示「已连接」）
+- 🛠 设置只保留在飞机大战暂停（长按 A）
+- 🎙 语音桥接工具改名 `tools/voice_bridge.py`，串口协议前缀 `[voice]`
 
-## v3.2 回顾
+## v3.4 回顾
 
-- 主菜单、飞机暂停/BOSS/精英、工具包升级、骰子四模式、语音播报、外置题库
+- 飞机大战 v4：武器等级 Lv1-3、粒子爆炸、BOSS 预警 + 三套弹幕、受击红闪/击破金闪
+- 语音链路：设备录音 → WAV → whisper 转写（自动简体）→ `opencode run`
 
 ---
 
@@ -41,60 +43,56 @@ M5Stack **StickS3 (K150)** 上的多功能聚会盒子：骰子喝酒、体感�
 
 ---
 
-## 🎙 语音控制 opencode（新）
+## 🎙 语音控制 opencode
 
-语音链路：**StickS3 麦克风 → USB 串口 → 电脑 whisper.cpp 转写 → `opencode run`**
+链路：**StickS3 麦克风 → USB 串口 → 电脑 whisper.cpp 转写 → `opencode run`**
 
 ### 设备端
-1. 主菜单 → **语音输入** → 进入（麦克风预热约 1 秒）
+1. 主菜单 → **语音输入** → 进入（预热约 1 秒）
 2. **按住 A 说话**（中文，最长 6 秒），**松开 A** 发送
 3. 屏幕显示「已发送 x.xs」
 
-### 电脑端（一次性准备）
+### 电脑端（本机已装好）
 
 ```bash
-brew install whisper-cpp
-pip3 install --user zhconv     # 繁体→简体
-mkdir -p ~/.cache/whisper
-curl -L -o ~/.cache/whisper/ggml-base.bin \
-  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin
+brew install whisper-cpp        # 已装
+pip3 install --user zhconv      # 已装（繁→简）
+# 模型：~/.cache/whisper/ggml-base.bin（141MB，已下载）
 ```
-
-> 本机已装好 whisper-cli、zhconv 和 ggml-base 模型（141MB），可直接用。
 
 ### 使用
 
 ```bash
-python3 tools/jarvis.py          # 只转写并打印
-python3 tools/jarvis.py --run    # 转写后直接执行 opencode run "<文本>"
-python3 tools/jarvis.py --file voice.wav   # 转写本地文件
+python3 tools/voice_bridge.py          # 只转写并打印
+python3 tools/voice_bridge.py --run    # 转写后直接 opencode run "<文本>"
+python3 tools/voice_bridge.py --file voice.wav
 ```
 
-- 录音会自动保存到 `jarvis_voice/voice_*.wav`
-- 换更大模型：`--model ~/.cache/whisper/ggml-large-v3.bin`（更准但更慢）
+- 录音自动保存到 `voice_clips/`（历史目录名，可改 `--outdir`）
 
 ---
 
-## 🏠 主菜单（竖屏像素风）
+## 🏠 主菜单（手机桌面 · 拟物图标）
 
-开机动画后进入：**JARVIS** 像素标题 → 骰子喝酒 / 工具包 / 飞机大战 / 语音输入。
-B 换项、A 进入；选中项橙色双线框 + 箭头。
+状态栏（信号格 + 电量）→ 2×2 图标：骰子喝酒 / 工具包 / 飞机大战 / 语音输入。
+B 换项、A 进入；选中项白色双线框 + 页点联动 + Home 指示条。
 
 ## ✈️ 飞机大战
 
 - 竖屏 135×240，开局校准（保持水平 → 向右倾斜）
 - 倾斜机身控制，甩动机身投炸弹
-- 红色小兵 / 紫色精英（三连发）/ 橙色冲锋兵 / 每 70 分 BOSS（血条+五向弹幕）
+- 武器等级 Lv1-3（受击降级）、粒子爆炸、连击倍率
+- 敌人：小兵 / 精英（三连发）/ 冲锋兵 / BOSS（预警 + 五向扇、瞄准三连、七向扇轮换）
 - 道具 P 三向火力 / S 护盾 / H 回血 / B 炸弹
-- 连击倍率 ×5、最高分持久化
+- 最高分持久化
 
-## 🛠 工具包
+## 🛠 工具包（拟物）
 
-- **秒表**：长按 A 计次（圈速）
-- **水平仪**：长按 A 校准，实时角度读数
-- **节拍器**：点按 A 测速（tap tempo），长按 A 重置
+- **秒表**：金属表壳绿色 LCD，长按 A 计次
+- **水平仪**：金属圈玻璃腔，长按 A 校准，角度读数
+- **节拍器**：木质琴身 + 摆动摆杆，点按 A 测速
 
-## 🍷 骰子喝酒
+## 🍷 骰子喝酒（毛毡酒桌）
 
 | 结果 | 惩罚 |
 | --- | --- |
@@ -103,7 +101,7 @@ B 换项、A 进入；选中项橙色双线框 + 箭头。
 | 其他对子 | 喝点数口啤酒 |
 | 非对子 3~5 / 6~9 / 10~12 | 红酒 1 口 / 啤酒 2 口 / 白酒 1 口 |
 
-比大小、大冒险（题库可外置）、记分板（排行 + 16 轮走势图）、2-8 人轮转、中文语音播报。
+比大小、大冒险（题库外置）、记分板（排行 + 16 轮走势图）、2-8 人轮转、中文语音播报。
 
 ---
 
@@ -126,7 +124,7 @@ arduino-cli upload -p $(ls /dev/cu.usbmodem* | head -1) \
 
 ---
 
-## 🧪 测试回归（每次烧录必跑）
+## 🧪 测试回归
 
 ```bash
 python3 tools/gen_font.py     # 改了 .ino 文案才需要
@@ -134,17 +132,14 @@ python3 tools/test_font.py    # ① 排版回归
 python3 tools/test_device.py  # ② 设备回归 42 项
 ```
 
-覆盖：开机动效后主菜单、菜单四项、工具包、语音应用（麦克风自测 8000 samples）、飞机暂停/继续/退出、掷骰、比大小、跳过、音量/音效/播报、摇晃自测、题库、图表、持久化。
-
 ---
 
 ## 🧩 技术说明
 
-- **像素字体**：内置 5×7 点阵（J/A/R/V/I/S），用于 JARVIS 标题
-- **语音采集**：ES8311 麦克风 16kHz/16bit，0.5s 分块双缓冲，PSRAM 环形录制（最长 6s）
-- **串口协议**：`[jarvis] audio <samples> <rate>\n` + 原始 PCM；主机工具落盘 WAV
-- **转写**：whisper.cpp（whisper-cli）`-l zh`；`--run` 直接调用 `opencode run`
-- **飞机**：25×28 位图逐行 RLE 绘制；精英 25 分后三连发；BOSS 每 70 分
+- **拟物组件**：`bevelPanel()`（投影/渐变/高光）、`cnDrawEmb()`（浮雕文字）、`drawMetalBg()`（拉丝金属）、`drawFeltBg()`（毛毡）
+- **字库**：GB2312 一级 + .ino 扫描，16px 全量 / 24px 界面文案，比例字距
+- **语音采集**：ES8311 16kHz/16bit，0.5s 分块双缓冲，PSRAM 环形录制（最长 6s）
+- **串口协议**：`[voice] audio <samples> <rate>\n` + 原始 PCM
 - **持久化**：NVS `players/cur/sips/vol/snd/vc/hsip/hwho/hn/hh/bpm/phi/lvx/lvy`
 
 ### 串口调试（115200）
@@ -176,7 +171,7 @@ StickS3_DiceGame/
 │   ├── gen_font.py / gen_voice.py
 │   ├── test_font.py / test_device.py
 │   ├── upload_cards.py
-│   └── jarvis.py                 # 语音 → whisper → opencode
+│   └── voice_bridge.py           # 语音 → whisper → opencode
 └── build/
 ```
 
