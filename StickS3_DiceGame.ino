@@ -1,23 +1,25 @@
 /*
  * ─────────────────────────────────────────────────────────────
- *  StickS3 骰子喝酒 · v3.14
+ *  StickS3 骰子喝酒 · v4.0
  * ─────────────────────────────────────────────────────────────
  *
  *  硬件 : M5Stack StickS3 (K150)
  *         ESP32-S3 / ST7789P3 135x240 / BMI270 IMU
  *         KEY1=G11(BtnA) / KEY2=G12(BtnB) / ES8311 扬声器
  *
- *  玩法 :
- *    · 摇骰喝酒  摇一摇或按A掷两颗骰，按规则喝酒，轮流坐庄
- *    · 比大小    当前玩家 vs 下一位玩家，输家喝一口
- *    · 大冒险    随机抽真心话 / 大冒险卡（题库可外置到 SPIFFS）
- *    · 记分板    全员排行 + 近16轮喝酒走势图
- *    · A+B 组合键 跳过当前玩家
- *    · B键短按  切换模式 / B键长按 设置（人数、音量、音效、播报）
+ *  应用 :
+ *    · 骰子喝酒  摇一摇或按A掷两颗骰，按规则喝酒，轮流坐庄
+ *    · 口袋先知  16 题 MBTI 性格测试，出 4 字类型 + 中文解读
+ *    · NFC 读写  Grove NFC(WS1850S/MFRC522@0x28) 读 UID / 读写 NDEF 文本
+ *    · 语音输入棒 USB 麦克风 + HID 键盘（录音经主机转写，B 键 Cmd+V 粘贴）
+ *    · 工具包    秒表 / 水平仪 / 节拍器
+ *    · A+B 组合键 跳过当前玩家（骰子）
+ *    · B 短按 切换 / B 长按 设置或返回
  *
- *  v3.14 新增 :
- *    · 语音播报：预录中文片段拼接（玩家/口数/酒种/特殊结果），离线即时
- *    · 设置页增加「播报」开关，音量统一控制，掉电保存
+ *  v4.0 变更 :
+ *    · 移除飞机大战、旧语音输入
+ *    · 新增 MBTI / NFC / USB 语音棒；USB 复合设备 UAC 麦克风 + HID 键盘
+ *    · 主菜单 5 项，保留时间与电池显示
  *
  *  v2.2 新增 :
  *    · 题库外置 SPIFFS (/cards.txt)，串口工具导入，免重新编译
@@ -33,6 +35,16 @@
 #include <esp_heap_caps.h>
 #include "cn_font.h"
 #include "voice_data.h"
+#include "USB.h"
+#include "USBAudioCard.h"
+#include "USBHIDKeyboard.h"
+#include "soc/rtc_cntl_reg.h"
+
+// v4.0：串口也走 TinyUSB 复合设备（CDC + UAC 麦克风 + HID 键盘）
+// 因此编译需 USBMode=default + CDCOnBoot=disabled（否则核心会提前启动 TinyUSB）
+USBCDC cdcSerial(0);
+#undef Serial
+#define Serial cdcSerial
 
 /* ───────────── 常量 ───────────── */
 static const int SCR_W = 240;
@@ -46,7 +58,7 @@ enum Mode : uint8_t { M_ROLL = 0, M_DUEL, M_CARD, M_BOARD, M_COUNT };
 static const char* MODE_NAME[M_COUNT] = { "摇骰喝酒", "比大小", "大冒险", "记分板" };
 
 // 应用（主菜单）: 骰子 / 工具 / 飞机 / 语音输入
-enum App : uint8_t { APP_MENU = 0, APP_DICE, APP_TOOLS, APP_PLANE, APP_VOICE, APP_COUNT };
+enum App : uint8_t { APP_MENU = 0, APP_DICE, APP_MBTI, APP_NFC, APP_MIC, APP_TOOLS, APP_COUNT };
 static const char* APP_ENTRY[4] = { "骰子喝酒", "工具包", "飞机大战", "语音输入" };
 
 // 工具包子工具
@@ -54,8 +66,7 @@ enum Tool : uint8_t { T_SW = 0, T_LEVEL, T_METRO, T_COUNT };
 static const char* TOOL_NAME[T_COUNT] = { "秒表", "水平仪", "节拍器" };
 
 // 设置上下文：骰子设置 / 飞机设置
-enum SettingsKind : uint8_t { SK_DICE = 0, SK_PLANE };
-static const char* DIFF_NAME[3] = { "简单", "普通", "困难" };
+enum SettingsKind : uint8_t { SK_DICE = 0 };
 
 enum Drink : uint8_t { D_WINE = 0, D_BEER, D_SHOT };
 static const char* DRINK_NAME[3] = { "红酒", "啤酒", "白酒" };
@@ -130,7 +141,6 @@ Preferences prefs;
 bool fsOk = false;
 
 SettingsKind settingsKind = SK_DICE;
-uint8_t planeDiff = 1;      // 0 简单 / 1 普通 / 2 困难
 App app = APP_DICE;         // 默认进骰子应用
 uint8_t menuSel = 0;
 App settingsReturn = APP_DICE;
@@ -152,9 +162,6 @@ uint32_t lastBeatMs = 0;
 uint32_t lastTapMs = 0;
 uint8_t beatIdx = 0;
 
-// 飞机大战
-uint16_t planeHi = 0;
-bool planeQuit = false;
 bool aLongUsed = false;
 
 Mode mode = M_ROLL;
@@ -170,6 +177,7 @@ uint8_t boardPage = 0;
 uint8_t volumePct = 40;                 // 0-100，步进 20，默认 40
 bool soundOn = true;
 bool voiceOn = true;
+static char mbtiCode[5] = "----";
 
 // 语音播报（片段拼接）
 static uint8_t* vbuf = nullptr;
@@ -245,8 +253,7 @@ static void saveState() {
   prefs.putUChar("snd", soundOn ? 1 : 0);
   prefs.putUChar("vc", voiceOn ? 1 : 0);
   prefs.putUShort("bpm", bpm);
-  prefs.putUShort("phi", planeHi);
-  prefs.putUChar("pd", planeDiff);
+  prefs.putString("mbti", mbtiCode);
   prefs.putUShort("lvx", (uint16_t)(int16_t)(lvBaseX * 1000));
   prefs.putUShort("lvy", (uint16_t)(int16_t)(lvBaseY * 1000));
   prefs.putBytes("sips", sips, sizeof(sips));
@@ -269,9 +276,9 @@ static void loadState() {
   voiceOn = prefs.getUChar("vc", 1) != 0;
   bpm = prefs.getUShort("bpm", 120);
   if (bpm < 40 || bpm > 240) bpm = 120;
-  planeHi = prefs.getUShort("phi", 0);
-  planeDiff = prefs.getUChar("pd", 1);
-  if (planeDiff > 2) planeDiff = 1;
+  String mt = prefs.getString("mbti", "----");
+  if (mt.length() == 4) { strncpy(mbtiCode, mt.c_str(), 4); mbtiCode[4] = 0; }
+  else strcpy(mbtiCode, "----");
   lvBaseX = (int16_t)prefs.getUShort("lvx", 0) / 1000.0f;
   lvBaseY = (int16_t)prefs.getUShort("lvy", 0) / 1000.0f;
   prefs.getBytes("hsip", histSips, sizeof(histSips));
@@ -294,6 +301,7 @@ static void histPush(uint8_t s, uint8_t who) {
 }
 
 /* ═════════════ 汉字绘制（比例字距） ═════════════ */
+static lgfx::v1::LovyanGFX* drawGfx = nullptr;   // setup() 里绑定，避免全局构造期 M5.Lcd 未就绪
 static int cnGlyphIndex(uint32_t cp) {
   for (int i = 0; i < CN_COUNT; ++i)
     if (CN_CODES[i] == cp) return i;
@@ -341,7 +349,7 @@ static int drawGlyph(int x, int y, uint32_t cp, uint16_t color, bool big) {
     for (int row = 0; row < h; ++row) {
       for (int col = 0; col < w && col < h; ++col) {
         if (g[row * bpr + (col >> 3)] & (0x80 >> (col & 7)))
-          M5.Lcd.writePixel(x + col, y + row, color);
+          drawGfx->writePixel(x + col, y + row, color);
       }
     }
   }
@@ -351,14 +359,14 @@ static int drawGlyph(int x, int y, uint32_t cp, uint16_t color, bool big) {
 static void cnDraw(int x, int y, const char* s, uint16_t color, bool big) {
   const uint8_t* p = (const uint8_t*)s;
   int cx = x;
-  M5.Lcd.startWrite();
+  drawGfx->startWrite();
   while (*p) {
     uint32_t cp;
     int n = utf8Decode(p, &cp);
     cx += drawGlyph(cx, y, cp, color, big);
     p += n;
   }
-  M5.Lcd.endWrite();
+  drawGfx->endWrite();
 }
 
 static void cnDrawCenter(int y, const char* s, uint16_t color, bool big) {
@@ -395,7 +403,7 @@ static void cnDrawCenterEmbAt(int cx, int y, const char* s, uint16_t fg, uint16_
 static void cnDrawWrapped(const char* s, int x, int y, int maxW, int lineH, uint16_t color, bool big) {
   const uint8_t* p = (const uint8_t*)s;
   int cx = x, cy = y, lineW = 0, line = 0;
-  M5.Lcd.startWrite();
+  drawGfx->startWrite();
   while (*p) {
     uint32_t cp;
     int n = utf8Decode(p, &cp);
@@ -411,7 +419,7 @@ static void cnDrawWrapped(const char* s, int x, int y, int maxW, int lineH, uint
     lineW += cw;
     p += n;
   }
-  M5.Lcd.endWrite();
+  drawGfx->endWrite();
 }
 
 /* ═════════════ 像素字体（5x7） ═════════════ */
@@ -819,30 +827,14 @@ static void drawSettings() {
   M5.Lcd.fillRect(0, 0, PW, 34, 0x101318);
   M5.Lcd.drawFastHLine(0, 33, PW, 0x1E232C);
   cnDraw(10, 5, "设置", C_TEXT, true);
-  cnDrawRight(124, 8, settingsKind == SK_PLANE ? "飞机" : "骰子", 0x6A7280, false);
+  cnDrawRight(124, 8, "骰子", 0x6A7280, false);
 
-  bool plane = (settingsKind == SK_PLANE);
-  const char* labels[4];
+  const char* labels[4] = { "玩家人数", "音量", "音效", "播报" };
   char vals[4][12];
-  if (plane) {
-    labels[0] = "难度";
-    labels[1] = "音量";
-    labels[2] = "音效";
-    labels[3] = "播报";
-    snprintf(vals[0], sizeof(vals[0]), "%s", DIFF_NAME[planeDiff]);
-    snprintf(vals[1], sizeof(vals[1]), "%d%%", volumePct);
-    snprintf(vals[2], sizeof(vals[2]), "%s", soundOn ? "开" : "关");
-    snprintf(vals[3], sizeof(vals[3]), "%s", voiceOn ? "开" : "关");
-  } else {
-    labels[0] = "玩家人数";
-    labels[1] = "音量";
-    labels[2] = "音效";
-    labels[3] = "播报";
-    snprintf(vals[0], sizeof(vals[0]), "%d人", playerCount);
-    snprintf(vals[1], sizeof(vals[1]), "%d%%", volumePct);
-    snprintf(vals[2], sizeof(vals[2]), "%s", soundOn ? "开" : "关");
-    snprintf(vals[3], sizeof(vals[3]), "%s", voiceOn ? "开" : "关");
-  }
+  snprintf(vals[0], sizeof(vals[0]), "%d人", playerCount);
+  snprintf(vals[1], sizeof(vals[1]), "%d%%", volumePct);
+  snprintf(vals[2], sizeof(vals[2]), "%s", soundOn ? "开" : "关");
+  snprintf(vals[3], sizeof(vals[3]), "%s", voiceOn ? "开" : "关");
   for (int i = 0; i < 4; ++i) {
     int y = 42 + i * 44;
     bool sel = (i == settingsItem);
@@ -861,38 +853,24 @@ static void drawSettings() {
 
 // 设置项调整（按上下文）
 static void settingsAdjust() {
-  if (settingsKind == SK_PLANE) {
-    if (settingsItem == 0) {
-      planeDiff = (planeDiff + 1) % 3;
-    } else if (settingsItem == 1) {
-      volumePct = (volumePct >= 100) ? 0 : volumePct + 20;
-      applyVolume();
-    } else if (settingsItem == 2) {
-      soundOn = !soundOn;
-    } else {
-      voiceOn = !voiceOn;
-      if (!voiceOn) M5.Speaker.stop();
-    }
+  if (settingsItem == 0) {
+    playerCount = (playerCount >= 8) ? 2 : playerCount + 1;
+    if (curPlayer >= playerCount) curPlayer = 0;
+  } else if (settingsItem == 1) {
+    volumePct = (volumePct >= 100) ? 0 : volumePct + 20;
+    applyVolume();
+  } else if (settingsItem == 2) {
+    soundOn = !soundOn;
   } else {
-    if (settingsItem == 0) {
-      playerCount = (playerCount >= 8) ? 2 : playerCount + 1;
-      if (curPlayer >= playerCount) curPlayer = 0;
-    } else if (settingsItem == 1) {
-      volumePct = (volumePct >= 100) ? 0 : volumePct + 20;
-      applyVolume();
-    } else if (settingsItem == 2) {
-      soundOn = !soundOn;
-    } else {
-      voiceOn = !voiceOn;
-      if (!voiceOn) M5.Speaker.stop();
-    }
+    voiceOn = !voiceOn;
+    if (!voiceOn) M5.Speaker.stop();
   }
   saveState();
   sfxClick();
   drawSettings();
-  Serial.printf("[dice] set sk=%d item=%d players=%d vol=%d snd=%d vc=%d diff=%d\n",
+  Serial.printf("[dice] set sk=%d item=%d players=%d vol=%d snd=%d vc=%d\n",
                 (int)settingsKind, settingsItem, playerCount, volumePct,
-                soundOn ? 1 : 0, voiceOn ? 1 : 0, planeDiff);
+                soundOn ? 1 : 0, voiceOn ? 1 : 0);
 }
 
 static void drawTestPage() {
@@ -923,11 +901,11 @@ static void drawBatteryPortrait() {
 }
 
 // 菜单位置 → 应用
-static const uint8_t MENU_APPS[4] = { APP_DICE, APP_PLANE, APP_VOICE, APP_TOOLS };
-static const char* MENU_NAMES[4] = { "骰子喝酒", "飞机大战", "语音输入", "工具包" };
+static const uint8_t MENU_APPS[5] = { APP_DICE, APP_MBTI, APP_NFC, APP_MIC, APP_TOOLS };
+static const char* MENU_NAMES[5] = { "骰子喝酒", "口袋先知", "NFC 读写", "语音输入棒", "工具包" };
 
 static uint8_t menuPos(App a) {
-  for (int i = 0; i < 4; ++i) if (MENU_APPS[i] == a) return i;
+  for (int i = 0; i < 5; ++i) if (MENU_APPS[i] == a) return i;
   return 0;
 }
 
@@ -936,10 +914,15 @@ static void drawMenuIconLine(int i, int x, int y, uint16_t c) {
     M5.Lcd.drawRoundRect(x, y, 18, 18, 4, c);
     M5.Lcd.fillCircle(x + 6, y + 6, 2, c);
     M5.Lcd.fillCircle(x + 12, y + 12, 2, c);
-  } else if (i == 1) {       // 飞机线框
-    M5.Lcd.drawTriangle(x + 9, y, x + 1, y + 18, x + 17, y + 18, c);
-    M5.Lcd.drawFastVLine(x + 9, y + 3, 13, c);
-  } else if (i == 2) {       // 麦克风线框
+  } else if (i == 1) {       // 先知（水晶球）
+    M5.Lcd.drawCircle(x + 9, y + 10, 8, c);
+    M5.Lcd.fillTriangle(x + 9, y + 4, x + 12, y + 10, x + 6, y + 10, c);
+    M5.Lcd.drawFastHLine(x + 2, y + 19, 14, c);
+  } else if (i == 2) {       // NFC 波纹
+    M5.Lcd.drawCircle(x + 4, y + 9, 3, c);
+    M5.Lcd.drawCircle(x + 4, y + 9, 8, 0x39E7);
+    M5.Lcd.drawCircle(x + 4, y + 9, 13, 0x2124);
+  } else if (i == 3) {       // 麦克风线框
     M5.Lcd.drawRoundRect(x + 5, y, 7, 12, 3, c);
     M5.Lcd.drawCircle(x + 8, y + 11, 6, c);
     M5.Lcd.drawFastVLine(x + 8, y + 17, 3, c);
@@ -967,22 +950,22 @@ static void drawMenu() {
   }
   drawBatteryPortrait();
 
-  for (int i = 0; i < 4; ++i) {
-    int y = 42 + i * 44;
+  for (int i = 0; i < 5; ++i) {
+    int y = 36 + i * 37;
     bool sel = (i == menuSel);
-    M5.Lcd.fillRect(0, y, PW, 40, 0x0000);
+    M5.Lcd.fillRect(0, y, PW, 33, 0x0000);
     if (sel) {
-      M5.Lcd.fillRect(6, y, PW - 12, 40, 0x18E3);
-      M5.Lcd.fillRect(6, y, 3, 40, 0xFD20);
+      M5.Lcd.fillRect(6, y, PW - 12, 33, 0x18E3);
+      M5.Lcd.fillRect(6, y, 3, 33, 0xFD20);
     }
     uint16_t ic = sel ? 0xFD20 : 0x9CF3;
     uint16_t tc = sel ? 0xFFFFFF : 0xC8C8C8;
-    drawMenuIconLine(i, 20, y + 10, ic);
-    cnDraw(48, y + 11, MENU_NAMES[i], tc, false);
-    if (sel) cnDrawRight(122, y + 11, ">", 0xFD20, false);
-    M5.Lcd.drawFastHLine(0, y + 41, PW, 0x2124);
+    drawMenuIconLine(i, 18, y + 8, ic);
+    cnDraw(46, y + 7, MENU_NAMES[i], tc, false);
+    if (sel) cnDrawRight(122, y + 7, ">", 0xFD20, false);
+    M5.Lcd.drawFastHLine(0, y + 34, PW, 0x2124);
   }
-  cnDrawCenterAt(PW / 2, 220, "B换项  A进入", 0x8410, false);
+  cnDrawCenterAt(PW / 2, 221, "B换项  A进入", 0x8410, false);
 }
 
 /* ═════════════ 工具包 ═════════════ */
@@ -1108,924 +1091,399 @@ static void toolEnter() {
   drawTools();
 }
 
-/* ═════════════ 飞机大战 v3（竖屏体感 · 暂停/BOSS） ═════════════ */
-static const int PLAY_Y = 206;
+/* ═════════════ 口袋先知 · MBTI 性格测试 ═════════════ */
+#define MBTI_N 16
 
-struct PBullet { float x, y; bool on; };
-struct EBullet { float x, y, vx; bool on; };
-struct PEnemy { float x, y, vy; uint8_t hp, type; uint32_t nextShot; bool on; };
-struct PPick { float x, y; uint8_t kind; bool on; };
-struct PStar { uint8_t x, y, spd; };
-struct PBoss { float x, dir; int16_t hp, maxhp; uint32_t nextShot; uint8_t pattern; bool on; };
-struct PParticle { float x, y, vx, vy; uint8_t life; uint16_t color; };
-struct PFloat { float x, y; uint8_t life; uint16_t color; char txt[10]; };
-
-static PBullet pbul[10];
-static EBullet ebul[12];
-static PEnemy pen[6];
-static PPick pickups[3];
-static PStar stars[24];
-static PBoss boss;
-static PParticle parts[26];
-static PFloat pfloats[6];
-static uint32_t planeStartMs;
-static uint8_t weaponLv;
-static uint16_t nextWeaponScore;
-static bool bossWarn;
-static uint32_t bossWarnUntil;
-static uint32_t hitFlashUntil;
-static uint32_t goldFlashUntil;
-static bool wingsOn;
-static uint32_t lastWingShot;
-static uint32_t bombWaveUntil;
-static float bombWaveX;
-static uint16_t waveNo;
-static uint32_t waveAt;
-static bool lastNewHi;
-
-static float planeX = PW / 2;
-static float tiltBase = 0;
-static float tiltDir = 1;
-static float tiltSmooth = 0;
-static uint8_t planeLives, planeBombs;
-static uint16_t planeScore, planeCombo;
-static uint32_t lastShotMs, lastSpawnMs, invUntil, shieldUntil, powerUntil;
-static uint32_t comboAt, bombAt;
-static uint16_t nextBossScore;
-static uint8_t bossCount;
-static bool planePaused;
-static bool planeRestart;
-
-static void starsInit() {
-  for (auto& s : stars) {
-    s.x = random(0, PW);
-    s.y = random(20, PH);
-    s.spd = random(1, 3);
-  }
-}
-
-static void planeInit() {
-  planeX = PW / 2;
-  planeLives = 3;
-  planeBombs = 2;
-  planeScore = 0;
-  planeCombo = 0;
-  tiltSmooth = 0;
-  for (auto& b : pbul) b.on = false;
-  for (auto& b : ebul) b.on = false;
-  for (auto& e : pen) e.on = false;
-  for (auto& p : pickups) p.on = false;
-  boss.on = false;
-  bossCount = 0;
-  nextBossScore = 70;
-  weaponLv = 1;
-  nextWeaponScore = 40;
-  bossWarn = false;
-  bossWarnUntil = 0;
-  hitFlashUntil = 0;
-  goldFlashUntil = 0;
-  wingsOn = false;
-  lastWingShot = 0;
-  bombWaveUntil = 0;
-  bombWaveX = 120;
-  waveNo = 0;
-  waveAt = 0;
-  for (auto& pt : parts) pt.life = 0;
-  for (auto& f : pfloats) f.life = 0;
-  planeStartMs = millis();
-  planePaused = false;
-  starsInit();
-  lastShotMs = lastSpawnMs = millis();
-  invUntil = shieldUntil = powerUntil = 0;
-  comboAt = bombAt = 0;
-}
-
-// 竖屏校准：水平基准 + 向右倾斜方向（自动适配握持方向）
-static void planeCalibrate() {
-  M5.Lcd.setRotation(0);
-  M5.Lcd.fillScreen(0x05070B);
-  M5.Lcd.fillGradientRect(0, 0, PW, 26, 0x1E2836, 0x070A0F,
-                          lgfx::v1::fill_style_t::vertical_linear);
-  cnDraw(6, 4, "倾斜校准", 0xEAF2FF, true);
-
-  int cx = PW / 2, top = 38;
-  M5.Lcd.fillTriangle(cx, top, cx - 16, top + 26, cx + 16, top + 26, 0x2E9FD8);
-  M5.Lcd.fillRect(cx - 2, top + 4, 4, 30, 0x5FD0FF);
-  M5.Lcd.fillCircle(cx, top + 12, 3, 0x07FF);
-  M5.Lcd.fillRect(cx - 1, top + 34, 2, 4, 0xFD8040);
-
-  cnDrawCenterAt(PW / 2, 104, "保持水平", C_GOLD, true);
-  cnDrawCenterAt(PW / 2, 136, "把设备放平", 0x9AA6B8, false);
-  M5.Lcd.drawRect(24, 168, 87, 10, 0x3A4A60);
-  M5.Lcd.fillRect(26, 170, 83, 6, 0x0C141C);
-
-  float sum = 0;
-  int n = 0;
-  uint32_t t0 = millis();
-  while (true) {
-    uint32_t t = millis() - t0;
-    if (t >= 700) break;
-    M5.update();
-    if (Serial.available() && Serial.read() == 'q') { planeQuit = true; return; }
-    float ax, ay, az;
-    if (M5.Imu.getAccel(&ax, &ay, &az)) { sum += ay; ++n; }
-    M5.Lcd.fillRect(26, 170, (int)(83 * t / 700), 6, C_GOLD);
-    delay(20);
-  }
-  tiltBase = n ? sum / n : 0;
-
-  M5.Lcd.fillRect(0, 96, PW, 80, 0x05070B);
-  cnDrawCenterAt(PW / 2, 104, "向右倾斜", C_GOLD, true);
-  cnDrawCenterAt(PW / 2, 136, "保持 1 秒", 0x9AA6B8, false);
-  M5.Lcd.drawRect(24, 168, 87, 10, 0x3A4A60);
-  M5.Lcd.fillRect(26, 170, 83, 6, 0x0C141C);
-
-  sum = 0;
-  n = 0;
-  t0 = millis();
-  while (true) {
-    uint32_t t = millis() - t0;
-    if (t >= 1100) break;
-    M5.update();
-    if (Serial.available() && Serial.read() == 'q') { planeQuit = true; return; }
-    float ax, ay, az;
-    if (M5.Imu.getAccel(&ax, &ay, &az)) { sum += ay; ++n; }
-    M5.Lcd.fillRect(26, 170, (int)(83 * t / 1100), 6, C_GOLD);
-    delay(20);
-  }
-  float d = (n ? sum / n : 0) - tiltBase;
-  tiltDir = (d < 0 && fabsf(d) >= 0.04f) ? -1.0f : 1.0f;
-}
-
-
-static void spawnFloat(float x, float y, uint16_t c, const char* t) {
-  for (auto& f : pfloats) if (f.life == 0) {
-    f.x = x;
-    f.y = y;
-    f.life = 18;
-    f.color = c;
-    strncpy(f.txt, t, sizeof(f.txt) - 1);
-    f.txt[sizeof(f.txt) - 1] = 0;
-    break;
-  }
-}
-
-static void spawnBurst(float x, float y, uint16_t c, uint8_t n) {
-  for (int i = 0; i < n; ++i)
-    for (auto& p : parts) if (p.life == 0) {
-      p.x = x;
-      p.y = y;
-      p.vx = random(-120, 121) / 100.0f;
-      p.vy = random(-140, 41) / 100.0f;
-      p.life = 12 + random(0, 10);
-      p.color = c;
-      break;
-    }
-}
-
-// 战机位图（25x28, bit0=最左）
-static const uint32_t PLANE_BMP[28] = {
-  0x0001000, 0x0003800, 0x0003800, 0x0003800, 0x0007C00, 0x0007C00,
-  0x0007C00, 0x0007C00, 0x000FE00, 0x000FE00, 0x001FF00, 0x001FF00,
-  0x1FFFFFF, 0x1FFFFFF, 0x1FFFFFF, 0x0FFFFFE, 0x07FFFFC, 0x000FE00,
-  0x000FE00, 0x000FE00, 0x000FE00, 0x001FF00, 0x00FFFE0, 0x00FFFE0,
-  0x01FFFF0, 0x000FE00, 0x000C600, 0x000C600
+struct MbtiQ { uint8_t axis; const char* a; const char* b; };
+// axis 0=EI 1=SN 2=TF 3=JP ；A 选项记第一个极
+static const MbtiQ MBTI_Q[MBTI_N] = {
+  { 0, "再聊一会儿",       "赶紧回家充电" },
+  { 0, "主动开口打招呼",   "等对方先说话" },
+  { 0, "出门找人逛逛",     "一个人待着更舒服" },
+  { 0, "边说边理清思路",   "想清楚再开口" },
+  { 1, "亲眼看到的事实",   "直觉和可能性" },
+  { 1, "按步骤反复练",     "先弄懂原理" },
+  { 1, "务实、讲细节",     "爱幻想、跳跃" },
+  { 1, "具体发生了什么",   "整体给我的感觉" },
+  { 2, "先帮他分析问题",   "先安慰他的情绪" },
+  { 2, "逻辑上对不对",     "大家心里舒不舒服" },
+  { 2, "先看有没有道理",   "先觉得有点难过" },
+  { 2, "有能力的人",       "温暖的人" },
+  { 3, "提前排好计划",     "走到哪算哪" },
+  { 3, "没做完会不踏实",   "到时候再说" },
+  { 3, "整齐有序",         "乱但找得到" },
+  { 3, "有点被打乱",       "觉得挺有意思" },
 };
-static const int PLANE_W = 25;
-static const int PLANE_H = 28;
-static const int PLANE_CY = 198;
 
-static void drawPlaneSprite(uint32_t now) {
-  int x0 = (int)planeX - 12;
-  int y0 = PLAY_Y - 22;
-  bool inv = (now < invUntil);
-  uint16_t body = (inv && ((now / 100) & 1)) ? 0x7BEF : C_CYAN;
+struct MbtiT { const char* code; const char* name; const char* desc; };
+static const MbtiT MBTI_T[16] = {
+  { "INTJ", "建筑师", "独立想得远，爱拆解复杂问题。" },
+  { "INTP", "学者",   "好奇爱琢磨原理，讨厌被规矩绑。" },
+  { "ENTJ", "指挥官", "目标清楚行动快，喜欢掌控全局。" },
+  { "ENTP", "辩论家", "点子多，爱抬杠，最怕一成不变。" },
+  { "INFJ", "提倡者", "敏感有理想，愿为在意的人付出。" },
+  { "INFP", "调停者", "温和重感受，心里有个小世界。" },
+  { "ENFJ", "主人公", "会照顾人，擅长把气氛带起来。" },
+  { "ENFP", "竞选者", "热情想象足，容易被新鲜事点燃。" },
+  { "ISTJ", "物流师", "靠谱守规则，答应的事一定做到。" },
+  { "ISFJ", "守卫者", "细心体贴，先照顾别人的感受。" },
+  { "ESTJ", "总经理", "讲效率重秩序，喜欢把事落地。" },
+  { "ESFJ", "执政官", "热心重关系，是团队里的黏合剂。" },
+  { "ISTP", "鉴赏家", "冷静手巧，遇事不慌先动手。" },
+  { "ISFP", "探险家", "随性审美在线，喜欢活在当下。" },
+  { "ESTP", "企业家", "胆大反应快，想到就立刻去做。" },
+  { "ESFP", "表演者", "开朗爱热闹，天生的气氛担当。" },
+};
 
-  M5.Lcd.startWrite();
-  for (int row = 0; row < PLANE_H; ++row) {
-    uint32_t m = PLANE_BMP[row];
-    int col = 0;
-    while (col < PLANE_W) {
-      if (m & (1u << col)) {
-        int s = col;
-        while (col < PLANE_W && (m & (1u << col))) ++col;
-        M5.Lcd.fillRect(x0 + s, y0 + row, col - s, 1, body);
-      } else {
-        ++col;
-      }
-    }
-  }
-  M5.Lcd.fillRect(x0 + 11, y0 + 6, 3, 4, 0x07FF);   // 座舱
-  int fl = 4 + (int)((now / 40) % 6);
-  M5.Lcd.fillTriangle(x0 + 9, y0 + 27, x0 + 11, y0 + 27, x0 + 10, y0 + 27 + fl, 0xFC60);
-  M5.Lcd.fillTriangle(x0 + 14, y0 + 27, x0 + 16, y0 + 27, x0 + 15, y0 + 27 + fl, 0xFC60);
-  M5.Lcd.endWrite();
-  if (now < shieldUntil)
-    M5.Lcd.drawCircle((int)planeX, PLANE_CY, 18, C_GREEN);
+static const char* MBTI_POLE[4][2] = { { "E", "I" }, { "S", "N" }, { "T", "F" }, { "J", "P" } };
 
-  // 僚机
-  if (wingsOn) {
-    for (int s = -1; s <= 1; s += 2) {
-      int wx = (int)planeX + s * 18;
-      int wy = PLAY_Y + 2;
-      M5.Lcd.fillTriangle(wx, wy + 4, wx - 4, wy, wx + 4, wy, 0x9FE8FF);
-      M5.Lcd.fillRect(wx - 1, wy - 3, 2, 4, 0x5FD0FF);
-    }
-  }
-
-  // 炸弹冲击波
-  if (now < bombWaveUntil) {
-    float pr = 1.0f - (bombWaveUntil - now) / 420.0f;
-    int r = (int)(pr * 90);
-    M5.Lcd.drawCircle((int)bombWaveX, PLANE_CY, r, 0xFD20);
-    if (r > 8) M5.Lcd.drawCircle((int)bombWaveX, PLANE_CY, r - 8, 0xFFE080);
-  }
-
-  // 波次横幅
-  if (waveAt && now - waveAt < 1200) {
-    char wb[16];
-    snprintf(wb, sizeof(wb), "第 %u 波", waveNo);
-    cnDrawCenterAt(PW / 2, 66, wb, C_GOLD, true);
-  }
+static uint8_t mbtiIdx = 0;
+static uint8_t mbtiCnt[4] = { 0, 0, 0, 0 };
+static bool mbtiDone = false;
+static void mbtiReset() {
+  mbtiIdx = 0;
+  memset(mbtiCnt, 0, sizeof(mbtiCnt));
+  mbtiDone = false;
+  strcpy(mbtiCode, "----");
 }
 
-static void drawPlaneFrame(uint32_t now) {
-  M5.Lcd.fillRect(0, 0, PW, PH, C_BG);
-
-  for (auto& s : stars) {
-    M5.Lcd.drawPixel(s.x, s.y, (s.spd == 1) ? 0x39E7 : 0x6B4D);
-    s.y += s.spd;
-    if (s.y > PH) { s.y = 20; s.x = random(0, PW); s.spd = random(1, 3); }
-  }
-
-  // HUD
-  M5.Lcd.fillGradientRect(0, 0, PW, 20, 0x1E2836, 0x070A0F,
-                          lgfx::v1::fill_style_t::vertical_linear);
-  M5.Lcd.drawFastHLine(0, 19, PW, 0x3A4A60);
-  char b[24];
-  snprintf(b, sizeof(b), "分数 %u", planeScore);
-  cnDrawEmb(4, 2, b, 0xEAF2FF, 0x000000, false);
-  snprintf(b, sizeof(b), "W%u", (unsigned)(planeScore / 40 + 1));
-  cnDrawRightEmb(96, 2, b, 0xFFD98A, 0x000000, false);
-  for (int i = 0; i < planeLives; ++i) {
-    int x = 104 + i * 10;
-    M5.Lcd.fillTriangle(x, 6, x + 7, 10, x, 14, 0x5FE0FF);
-  }
-
-  // 连击徽章 / BOSS 血条
-  if (boss.on) {
-    M5.Lcd.fillRect(10, 22, PW - 20, 6, 0x2A0A0A);
-    M5.Lcd.drawRect(10, 22, PW - 20, 6, 0x5A1A1A);
-    int w = (PW - 24) * boss.hp / boss.maxhp;
-    if (w < 0) w = 0;
-    M5.Lcd.fillRect(12, 24, w, 2, 0xF04040);
-    for (int t = 1; t < 4; ++t)
-      M5.Lcd.drawFastVLine(12 + (PW - 24) * t / 4, 23, 4, 0x5A1A1A);
-  } else if (planeCombo >= 2 && now - comboAt < 2500) {
-    snprintf(b, sizeof(b), "连击 %u", planeCombo);
-    int w = cnTextWidth(b, false) + 10;
-    M5.Lcd.fillRoundRect(PW / 2 - w / 2, 22, w, 16, 8, 0x2A1E08);
-    cnDrawCenterAt(PW / 2, 22, b, C_GOLD, false);
-  }
-
-  // 底部：武器/僚机/炸弹/计时条
-  snprintf(b, sizeof(b), "Lv%u", weaponLv);
-  cnDrawEmb(4, 213, b, 0x7FE8FF, 0x000000, false);
-  if (wingsOn) cnDraw(30, 213, "僚机", 0x5FD0FF, false);
-  for (int i = 0; i < planeBombs; ++i)
-    M5.Lcd.fillCircle(122 - i * 10, 218, 3, 0xFFD98A);
-  if (now < shieldUntil) {
-    int w = (int)((shieldUntil - now) * 30 / 5000);
-    M5.Lcd.fillRect(4, 230, 30, 3, 0x173020);
-    M5.Lcd.fillRect(4, 230, w, 3, 0x39E75F);
-  }
-  if (now < powerUntil) {
-    int w = (int)((powerUntil - now) * 30 / 8000);
-    M5.Lcd.fillRect(PW - 34, 230, 30, 3, 0x2A1E08);
-    M5.Lcd.fillRect(PW - 34, 230, w, 3, 0xFDCB60);
-  }
-
-  // 道具
-  for (auto& p : pickups) if (p.on) {
-    uint16_t c = (p.kind == 0) ? C_CYAN : (p.kind == 1) ? C_GREEN : (p.kind == 2) ? C_GOLD : 0xFC60;
-    M5.Lcd.fillRoundRect((int)p.x - 6, (int)p.y - 6, 12, 12, 3, c);
-    const char* t = (p.kind == 0) ? "P" : (p.kind == 1) ? "S" : (p.kind == 2) ? "H" : "B";
-    int tw = cnTextWidth(t, false);
-    cnDraw((int)p.x - tw / 2, (int)p.y - 8, t, C_BG, false);
-  }
-
-  for (auto& bl : pbul) if (bl.on)
-    M5.Lcd.fillRect((int)bl.x - 1, (int)bl.y, 3, 7, 0xFFE0);
-  for (auto& eb : ebul) if (eb.on)
-    M5.Lcd.fillRect((int)eb.x - 2, (int)eb.y, 4, 7, 0xF800);
-
-  // 敌机
-  for (auto& e : pen) if (e.on) {
-    if (e.type == 0) {
-      M5.Lcd.fillTriangle((int)e.x, (int)e.y + 9, (int)e.x - 6, (int)e.y,
-                          (int)e.x + 6, (int)e.y, C_RED);
-    } else if (e.type == 1) {
-      M5.Lcd.fillTriangle((int)e.x, (int)e.y + 11, (int)e.x - 9, (int)e.y,
-                          (int)e.x + 9, (int)e.y, 0xB81F);
-      for (int i = 0; i < e.hp && i < 3; ++i)
-        M5.Lcd.fillRect((int)e.x - 5 + i * 5, (int)e.y - 4, 4, 2, C_GOLD);
-    } else {   // 冲锋兵
-      M5.Lcd.fillTriangle((int)e.x, (int)e.y + 12, (int)e.x - 4, (int)e.y,
-                          (int)e.x + 4, (int)e.y, 0xFC60);
-    }
-  }
-
-  // BOSS
-  if (boss.on) {
-    int bx = (int)boss.x;
-    M5.Lcd.fillRect(bx - 20, 48, 40, 10, 0xB81F);
-    M5.Lcd.fillTriangle(bx - 20, 48, bx - 30, 58, bx - 20, 58, 0x8810);
-    M5.Lcd.fillTriangle(bx + 20, 48, bx + 30, 58, bx + 20, 58, 0x8810);
-    M5.Lcd.fillRect(bx - 26, 58, 52, 5, 0x8810);
-    M5.Lcd.fillCircle(bx, 53, 3, C_GOLD);
-  }
-
-  // 粒子
-  for (auto& p : parts) if (p.life) {
-    p.x += p.vx;
-    p.y += p.vy;
-    p.vy += 0.05f;
-    --p.life;
-    M5.Lcd.fillRect((int)p.x, (int)p.y, 2, 2, p.color);
-  }
-
-  // 飘分
-  for (auto& f : pfloats) if (f.life) {
-    f.y -= 0.5f;
-    --f.life;
-    int w = cnTextWidth(f.txt, false);
-    cnDraw((int)f.x - w / 2, (int)f.y, f.txt, f.color, false);
-  }
-
-  // BOSS 预警
-  if (bossWarn && ((now / 140) & 1))
-    cnDrawCenterAt(PW / 2, 88, "WARNING", 0xFF4040, true);
-
-  if (boss.on) cnDrawCenterAt(PW / 2, 20, "BOSS", C_GOLD, false);
-
-  // 火力等级
-  char lv[8];
-  snprintf(lv, sizeof(lv), "Lv%u", weaponLv);
-  cnDraw(6, 218, lv, C_CYAN, false);
-
-  drawPlaneSprite(now);
-
-  if (now < hitFlashUntil) M5.Lcd.drawRect(0, 0, PW, PH, 0xFF2020);
-  if (now < goldFlashUntil) M5.Lcd.drawRect(0, 0, PW, PH, 0xFD20);
-}
-
-static void drawPauseIcon(int kind, int x, int y, uint16_t c) {
-  if (kind == 0) {          // 继续
-    M5.Lcd.fillTriangle(x, y, x, y + 12, x + 10, y + 6, c);
-  } else if (kind == 1) {   // 设置
-    M5.Lcd.drawCircle(x + 6, y + 6, 3, c);
-    M5.Lcd.fillRect(x + 5, y - 1, 2, 4, c);
-    M5.Lcd.fillRect(x + 5, y + 9, 2, 4, c);
-    M5.Lcd.fillRect(x - 1, y + 5, 4, 2, c);
-    M5.Lcd.fillRect(x + 9, y + 5, 4, 2, c);
-  } else if (kind == 2) {   // 重开
-    M5.Lcd.drawCircle(x + 6, y + 6, 5, c);
-    M5.Lcd.fillTriangle(x + 9, y - 1, x + 14, y + 2, x + 8, y + 3, c);
-  } else {                  // 菜单
-    M5.Lcd.fillTriangle(x + 6, y - 1, x, y + 6, x + 12, y + 6, c);
-    M5.Lcd.fillRect(x + 2, y + 6, 8, 7, c);
-  }
-}
-
-static void drawPauseOverlay() {
-  M5.Lcd.fillRect(0, 0, PW, PH, 0x000000);
-  M5.Lcd.fillRoundRect(8, 36, PW - 16, 176, 10, 0x0E141C);
-  M5.Lcd.drawRoundRect(8, 36, PW - 16, 176, 10, 0x2A3648);
-  cnDrawCenterAt(PW / 2, 46, "已暂停", C_GOLD, true);
-  char b[40];
-  snprintf(b, sizeof(b), "分数 %u   最高 %u", planeScore, planeHi);
-  cnDrawCenterAt(PW / 2, 78, b, 0xE8EDF5, false);
-  snprintf(b, sizeof(b), "第 %u 波   生存 %us", (unsigned)(planeScore / 40 + 1),
-           (unsigned)((millis() - planeStartMs) / 1000));
-  cnDrawCenterAt(PW / 2, 96, b, 0x7A8698, false);
-  M5.Lcd.fillRect(16, 112, PW - 32, 1, 0x243244);
-
-  struct Row { uint8_t icon; const char* label; const char* key; };
-  static const Row rows[4] = {
-    { 0, "继续", "A" },
-    { 1, "设置", "长按A" },
-    { 2, "重开", "B" },
-    { 3, "菜单", "长按B" },
-  };
-  for (int i = 0; i < 4; ++i) {
-    int y = 120 + i * 22;
-    drawPauseIcon(rows[i].icon, 20, y + 3, 0x8FD7FF);
-    cnDraw(42, y + 2, rows[i].label, 0xE8EDF5, false);
-    cnDrawRightEmb(120, y + 2, rows[i].key, 0x7A8698, 0x000000, false);
-  }
-}
-
-
-// 暂停中的设置页（A调整 B换项 长按B返回）
-static void runSettingsOverlay() {
-  settingsOpen = true;
-  settingsKind = SK_PLANE;
-  settingsItem = 0;
-  drawSettings();
-  bool bl = false;
-  while (true) {
-    M5.update();
-    if (M5.BtnB.pressedFor(700)) bl = true;
-    if (M5.BtnB.wasReleased()) {
-      if (bl) break;
-      settingsItem = (settingsItem + 1) % 4;
-      sfxClick();
-      drawSettings();
-    }
-    if (M5.BtnA.wasPressed()) settingsAdjust();
-    delay(10);
-  }
-  settingsOpen = false;
-}
-
-static void drawPlaneOver() {
+static void drawMbti() {
   M5.Lcd.setRotation(0);
-  M5.Lcd.fillScreen(0x05070B);
-  M5.Lcd.fillGradientRect(0, 0, PW, 26, 0x1E2836, 0x070A0F,
+  M5.Lcd.fillScreen(0x000000);
+  M5.Lcd.fillGradientRect(0, 0, PW, 26, 0x2945, 0x000000,
                           lgfx::v1::fill_style_t::vertical_linear);
-  cnDraw(6, 4, "飞机大战", 0xEAF2FF, true);
+  M5.Lcd.drawFastHLine(0, 25, PW, 0xFD20);
+  cnDraw(8, 3, "口袋先知", 0xFFFFFF, true);
 
-  M5.Lcd.fillRoundRect(8, 34, PW - 16, 160, 10, 0x0E141C);
-  M5.Lcd.drawRoundRect(8, 34, PW - 16, 160, 10, 0x2A3648);
-  cnDrawCenterAt(PW / 2, 44, lastNewHi ? "新纪录!" : "游戏结束",
-                 lastNewHi ? C_GOLD : 0xE8EDF5, true);
-  cnDrawCenterAt(PW / 2, 78, "本局得分", 0x7A8698, false);
-  char b[24];
-  snprintf(b, sizeof(b), "%u", planeScore);
-  cnDrawCenterAt(PW / 2, 96, b, C_GOLD, true);
-  snprintf(b, sizeof(b), "最高 %u", planeHi);
-  cnDrawCenterAt(PW / 2, 128, b, 0x9AA6B8, false);
-  snprintf(b, sizeof(b), "第 %u 波 · 生存 %us", (unsigned)(planeScore / 40 + 1),
-           (unsigned)((millis() - planeStartMs) / 1000));
-  cnDrawCenterAt(PW / 2, 146, b, 0x7A8698, false);
-  M5.Lcd.fillRect(20, 162, PW - 40, 1, 0x243244);
-  cnDrawCenterAt(PW / 2, 170, "按A重开", 0xE8EDF5, false);
-  cnDrawCenterAt(PW / 2, 186, "长按B菜单", 0x7A8698, false);
+  char b[16];
+  if (!mbtiDone) {
+    snprintf(b, sizeof(b), "%u/%d", (unsigned)(mbtiIdx + 1), MBTI_N);
+    cnDrawRight(126, 3, b, 0x9AA3B2, false);
+
+    // 进度条
+    int pw2 = (PW - 20) * mbtiIdx / MBTI_N;
+    M5.Lcd.fillRect(10, 28, PW - 20, 3, 0x1A2430);
+    if (pw2 > 0) M5.Lcd.fillRect(10, 28, pw2, 3, 0xFD20);
+
+    cnDrawCenterAt(PW / 2, 38, "更像哪一个?", 0x9AA3B2, false);
+
+    for (int i = 0; i < 2; ++i) {
+      int y = 58 + i * 76;
+      M5.Lcd.fillRoundRect(7, y, 121, 68, 8, 0x101018);
+      M5.Lcd.drawRoundRect(7, y, 121, 68, 8, 0x2A2A32);
+      M5.Lcd.fillRoundRect(13, y + 8, 18, 18, 5, 0x1E2836);
+      cnDraw(17, y + 8, i == 0 ? "A" : "B", 0xFD20, false);
+      cnDrawWrapped(i == 0 ? MBTI_Q[mbtiIdx].a : MBTI_Q[mbtiIdx].b,
+                    13, y + 34, 108, 18, 0xEAF2FF, false);
+    }
+    cnDrawCenterAt(PW / 2, 212, "A 选上   B 选下", 0x6A7280, false);
+    cnDrawCenterAt(PW / 2, 228, "长按B 退出", 0x4A5260, false);
+    return;
+  }
+
+  const MbtiT* t = nullptr;
+  for (int i = 0; i < 16; ++i)
+    if (strcmp(MBTI_T[i].code, mbtiCode) == 0) t = &MBTI_T[i];
+
+  M5.Lcd.fillRoundRect(8, 32, PW - 16, 54, 10, 0x101018);
+  M5.Lcd.drawRoundRect(8, 32, PW - 16, 54, 10, 0x2A2A32);
+  cnDrawCenterAt(PW / 2, 36, mbtiCode, 0xFD20, true);
+  if (t) cnDrawCenterAt(PW / 2, 64, t->name, 0xEAF2FF, false);
+
+  for (int i = 0; i < 4; ++i) {
+    int y = 96 + i * 16;
+    cnDraw(8, y, MBTI_POLE[i][0], 0x8FD7FF, false);
+    cnDrawRight(126, y, MBTI_POLE[i][1], 0x8FD7FF, false);
+    M5.Lcd.fillRect(24, y + 5, 87, 5, 0x1A2430);
+    int w = 87 * mbtiCnt[i] / 4;
+    if (w > 0) M5.Lcd.fillRect(24, y + 5, w, 5, 0xFD20);
+  }
+
+  if (t) cnDrawWrapped(t->desc, 10, 166, 115, 18, 0xC8D2E0, false);
+
+  cnDrawCenterAt(PW / 2, 208, "A 重新测", 0x9AA3B2, false);
+  cnDrawCenterAt(PW / 2, 226, "长按B 返回", 0x4A5260, false);
 }
 
-
-static void planeBomb(uint32_t now) {
-  if (planeBombs == 0 || now - bombAt < 1200) return;
-  bombAt = now;
-  bombWaveUntil = now + 420;
-  bombWaveX = planeX;
-  --planeBombs;
-  for (auto& e : pen) if (e.on) {
-    planeScore += (e.type ? 3 : 1);
-    e.on = false;
-  }
-  if (boss.on) {
-    boss.hp -= 8;
-    if (boss.hp <= 0) {
-      boss.on = false;
-      planeScore += 40;
-      ++bossCount;
-      nextBossScore = planeScore + 80 + bossCount * 30;
-    }
-  }
-  for (auto& eb : ebul) eb.on = false;
-  if (soundOn) {
-    M5.Speaker.tone(150, 300);
-    delay(120);
-    M5.Speaker.tone(90, 300);
-  }
-  M5.Lcd.drawRect(0, 0, PW, PH, C_GOLD);
-}
-
-static void bossSpawn(uint32_t now) {
-  boss.on = true;
-  boss.x = PW / 2;
-  boss.dir = random(2) ? 0.7f : -0.7f;
-  boss.maxhp = 14 + bossCount * 8;
-  if (planeDiff == 0) boss.maxhp = boss.maxhp * 80 / 100;
-  else if (planeDiff == 2) boss.maxhp = boss.maxhp * 130 / 100;
-  boss.hp = boss.maxhp;
-  boss.nextShot = now + 900;
-}
-
-// 返回 true = 重开本局；false = 结束（含退出）
-static bool playPlaneRound() {
-  planeInit();
-  uint32_t bothSince = 0;
-  uint32_t pauseBAt = 0;
-  uint32_t aPauseAt = 0;
-  bool aLongHeld = false;
-
-  while (true) {
-    M5.update();
-    uint32_t now = millis();
-
-    // 串口: q 退出 / z 暂停切换
-    while (Serial.available()) {
-      int c = Serial.read();
-      if (c == 'q') { planeQuit = true; return false; }
-      if (c == 'z') {
-        planePaused = !planePaused;
-        Serial.printf("[dice] pause=%d\n", planePaused ? 1 : 0);
-        if (planePaused) drawPauseOverlay();
-        else drawPlaneFrame(now);
-      }
-    }
-
-    if (planePaused) {
-      if (M5.BtnA.wasPressed()) aPauseAt = now;
-      if (M5.BtnA.pressedFor(700) && !aLongHeld) {
-        aLongHeld = true;
-        runSettingsOverlay();
-        drawPauseOverlay();
-      } else if (aPauseAt && M5.BtnA.wasReleased()) {
-        if (!aLongHeld) {
-          planePaused = false;
-          drawPlaneFrame(now);
-        }
-        aPauseAt = 0;
-        aLongHeld = false;
-      }
-      if (M5.BtnB.wasPressed()) pauseBAt = now;
-      if (M5.BtnB.pressedFor(800)) {
-        planeQuit = true;
-        bLongUsed = true;          // 防止松手后主循环误开设置
-        return false;
-      }
-      if (pauseBAt && M5.BtnB.wasReleased() && !aLongHeld) {
-        planeRestart = true;
-        return true;
-      }
-      delay(20);
-      continue;
-    }
-
-    if (M5.BtnA.isPressed() && M5.BtnB.isPressed()) {
-      if (!bothSince) bothSince = now;
-      else if (now - bothSince > 800) {
-        planeQuit = true;
-        bLongUsed = true;          // 防止松手后主循环误开设置
-        return false;
-      }
-    } else {
-      bothSince = 0;
-    }
-
-    if (M5.BtnB.wasPressed()) {   // 暂停
-      planePaused = true;
-      drawPauseOverlay();
-      continue;
-    }
-
-    // 竖屏体感：左右倾斜对应 IMU Y 轴（低通平滑）
-    float ax, ay, az;
-    if (M5.Imu.getAccel(&ax, &ay, &az)) {
-      float off = (ay - tiltBase) * tiltDir;
-      if (off > 0.5f) off = 0.5f;
-      if (off < -0.5f) off = -0.5f;
-      tiltSmooth = tiltSmooth * 0.75f + off * 0.25f;
-    }
-    float target = PW / 2 + tiltSmooth * 110.0f;
-    planeX += (target - planeX) * 0.25f;
-    if (planeX < 14) planeX = 14;
-    if (planeX > PW - 14) planeX = PW - 14;
-
-    // 甩动机身 = 炸弹
-    float gx, gy, gz;
-    if (M5.Imu.getGyro(&gx, &gy, &gz)) {
-      float gm = sqrtf(gx * gx + gy * gy + gz * gz);
-      if (gm > 280.0f) planeBomb(now);
-    }
-    if (M5.BtnA.wasPressed()) planeBomb(now);
-
-    // 自动开火（三向火力 8 秒）
-    if (now - lastShotMs >= 185) {
-      lastShotMs = now;
-      float offs[6];
-      int n = 0;
-      if (weaponLv <= 1) {
-        offs[n++] = 0;
-      } else if (weaponLv == 2) {
-        offs[n++] = -4;
-        offs[n++] = 4;
-      } else {
-        offs[n++] = 0;
-        offs[n++] = -8;
-        offs[n++] = 8;
-      }
-      if (now < powerUntil) {
-        offs[n++] = -13;
-        offs[n++] = 13;
-      }
-      for (int k = 0; k < n; ++k)
-        for (auto& bl : pbul) if (!bl.on) {
-          bl.on = true;
-          bl.x = planeX + offs[k];
-          bl.y = PLAY_Y - 26 + (k >= 3 ? 4 : 0);
-          break;
-        }
-      if (soundOn) M5.Speaker.tone(1900, 8);
-    }
-
-    // 僚机：50 分解锁，每 0.3s 双发
-    if (planeScore >= 50) wingsOn = true;
-    if (wingsOn && now - lastWingShot >= 300) {
-      lastWingShot = now;
-      for (int s = -1; s <= 1; s += 2)
-        for (auto& bl : pbul) if (!bl.on) {
-          bl.on = true;
-          bl.x = planeX + s * 18;
-          bl.y = PLAY_Y - 8;
-          break;
-        }
-    }
-    for (auto& bl : pbul) if (bl.on) { bl.y -= 7.5f; if (bl.y < 14) bl.on = false; }
-
-    // BOSS 预警
-    if (!boss.on && !bossWarn && planeScore >= nextBossScore) {
-      bossWarn = true;
-      bossWarnUntil = now + 1100;
-      if (soundOn) { M5.Speaker.tone(880, 120); delay(130); M5.Speaker.tone(440, 160); }
-    }
-    if (bossWarn && now >= bossWarnUntil) {
-      bossWarn = false;
-      bossSpawn(now);
-    }
-    if (boss.on) {
-      boss.x += boss.dir;
-      if (boss.x < 24) { boss.x = 24; boss.dir = fabsf(boss.dir); }
-      if (boss.x > PW - 24) { boss.x = PW - 24; boss.dir = -fabsf(boss.dir); }
-      if (now > boss.nextShot) {
-        boss.nextShot = now + random(800, 1200);
-        boss.pattern = (boss.pattern + 1) % 3;
-        if (boss.pattern == 0) {          // 五向扇
-          for (int k = -2; k <= 2; ++k)
-            for (auto& eb : ebul) if (!eb.on) {
-              eb.on = true;
-              eb.x = boss.x;
-              eb.y = 64;
-              eb.vx = k * 0.35f;
-              break;
-            }
-        } else if (boss.pattern == 1) {   // 瞄准三连
-          float base = (planeX - boss.x) * 0.012f;
-          for (int k = -1; k <= 1; ++k)
-            for (auto& eb : ebul) if (!eb.on) {
-              eb.on = true;
-              eb.x = boss.x;
-              eb.y = 64;
-              eb.vx = base + k * 0.25f;
-              break;
-            }
-        } else {                          // 七向扇
-          for (int k = -3; k <= 3; ++k)
-            for (auto& eb : ebul) if (!eb.on) {
-              eb.on = true;
-              eb.x = boss.x;
-              eb.y = 64;
-              eb.vx = k * 0.22f;
-              break;
-            }
-        }
-      }
-    }
-
-    uint16_t wn = planeScore / 40 + 1;
-    if (wn != waveNo) {
-      waveNo = wn;
-      waveAt = now;
-    }
-
-    // 刷敌机（难度随分数提升）
-    uint32_t interval = (planeScore * 10 < 640) ? (900 - planeScore * 10) : 260;
-    if (boss.on) interval = interval * 18 / 10;
-    interval = interval * (planeDiff == 0 ? 130 : (planeDiff == 2 ? 78 : 100)) / 100;
-    if (now - lastSpawnMs >= interval + (uint32_t)random(0, 180)) {
-      lastSpawnMs = now;
-      for (auto& e : pen) if (!e.on) {
-        uint8_t r = random(100);
-        if (planeScore >= 20 && r < 20) e.type = 2;          // 冲锋兵
-        else if (planeScore >= 8 && r < 55) e.type = 1;      // 精英
-        else e.type = 0;
-        e.hp = (e.type == 1) ? 3 : 1;
-        e.x = random(14, PW - 14);
-        e.y = 20;
-        float sp = (planeDiff == 0) ? 0.85f : (planeDiff == 2 ? 1.15f : 1.0f);
-        e.vy = (random(45, 85) / 100.0f + planeScore * 0.003f + (e.type == 2 ? 0.85f : 0)) * sp;
-        e.nextShot = now + random(900, 2200);
-        if (random(100) < 16) {
-          int xs[2] = { 34, 100 };
-          for (int t = 0; t < 2; ++t)
-            for (auto& e2 : pen) if (!e2.on) {
-              e2.on = true;
-              e2.type = 0;
-              e2.hp = 1;
-              e2.x = xs[t];
-              e2.y = 20;
-              e2.vy = e.vy;
-              e2.nextShot = 0;
-              break;
-            }
-        }
-        break;
-      }
-    }
-
-    // 敌机移动 / 碰撞 / 开火
-    for (auto& e : pen) if (e.on) {
-      e.y += e.vy;
-      if (e.y > PH + 8) { e.on = false; continue; }
-
-      for (auto& bl : pbul) if (bl.on && fabsf(bl.x - e.x) < 10 && fabsf(bl.y - e.y) < 11) {
-        bl.on = false;
-        if (e.hp > 0) --e.hp;
-        if (e.hp > 0) spawnBurst(e.x, e.y, 0xFFFFFF, 2);
-        if (e.hp == 0) {
-          e.on = false;
-          ++planeCombo;
-          comboAt = now;
-          uint16_t mult = 1 + (planeCombo / 4 > 4 ? 4 : planeCombo / 4);
-          planeScore += (e.type ? 3 : 1) * mult;
-          if (planeScore >= nextWeaponScore && weaponLv < 3) {
-            ++weaponLv;
-            nextWeaponScore = planeScore + 40;
-            if (soundOn) { M5.Speaker.tone(1568, 40); delay(50); M5.Speaker.tone(2093, 60); }
-          }
-          spawnBurst(e.x, e.y, (e.type == 1) ? 0xB81F : (e.type == 2 ? 0xFC60 : 0xF800), 6);
-          char fb[8];
-          snprintf(fb, sizeof(fb), "+%u", (unsigned)((e.type ? 3 : 1) * mult));
-          spawnFloat(e.x, e.y - 6, 0xFFD98A, fb);
-          if (random(100) < 22) {
-            for (auto& p : pickups) if (!p.on) {
-              p.on = true;
-              p.x = e.x;
-              p.y = e.y;
-              p.kind = random(4);
-              break;
-            }
-          }
-          if (soundOn) M5.Speaker.tone(1250, 20);
-        }
-        break;
-      }
-      if (!e.on) continue;
-
-      // 精英开火（分数越高越密）
-      if (e.type == 1 && now > e.nextShot && now > 3000) {
-        e.nextShot = now + random(1400, 2600);
-        int shots = (planeScore >= 25) ? 3 : 1;
-        for (int k = 0; k < shots; ++k) {
-          for (auto& eb : ebul) if (!eb.on) {
-            eb.on = true;
-            eb.x = e.x;
-            eb.y = e.y + 10;
-            eb.vx = (planeScore >= 25) ? (k - 1) * 0.35f : (planeX - e.x) * 0.012f;
-            break;
-          }
-        }
-      }
-
-      if (now > invUntil && fabsf(planeX - e.x) < 8 && fabsf((float)PLANE_CY - e.y) < 12) {
-        e.on = false;
-        if (now < shieldUntil) {
-          shieldUntil = 0;
-          if (soundOn) M5.Speaker.tone(800, 60);
-        } else {
-          if (planeLives) --planeLives;
-          planeCombo = 0;
-          weaponLv = 1;
-          nextWeaponScore = planeScore + 40;
-          invUntil = now + 1500;
-          hitFlashUntil = now + 160;
-          spawnBurst(planeX, PLANE_CY, 0x07FF, 10);
-          if (soundOn) M5.Speaker.tone(200, 220);
-        }
-        if (planeLives == 0) break;
-      }
-    }
-
-    // 玩家子弹命中 BOSS
-    if (boss.on) {
-      for (auto& bl : pbul) if (bl.on && fabsf(bl.x - boss.x) < 20 && bl.y > 36 && bl.y < 66) {
-        bl.on = false;
-        if (--boss.hp <= 0) {
-          boss.on = false;
-          planeScore += 40;
-          ++bossCount;
-          nextBossScore = planeScore + 80 + bossCount * 30;
-          spawnBurst(boss.x, 55, 0xB81F, 14);
-          spawnBurst(boss.x, 55, 0xFD20, 8);
-          spawnFloat(boss.x, 60, 0xFFD98A, "+40");
-          goldFlashUntil = now + 250;
-          for (int k = 0; k < 2; ++k)
-            for (auto& p : pickups) if (!p.on) {
-              p.on = true;
-              p.x = boss.x + (k ? 14 : -14);
-              p.y = 72;
-              p.kind = random(3);
-              break;
-            }
-          if (soundOn) { M5.Speaker.tone(300, 200); delay(210); M5.Speaker.tone(600, 300); }
-        } else if (soundOn) {
-          M5.Speaker.tone(900, 12);
-        }
-      }
-    }
-
-    // 敌弹移动 / 命中
-    for (auto& eb : ebul) if (eb.on) {
-      eb.y += 2.8f;
-      eb.x += eb.vx;
-      if (eb.y > PH + 6 || eb.x < 0 || eb.x > PW) { eb.on = false; continue; }
-      if (now > invUntil && fabsf(planeX - eb.x) < 7 && fabsf((float)PLANE_CY - eb.y) < 12) {
-        eb.on = false;
-        if (now < shieldUntil) {
-          shieldUntil = 0;
-          if (soundOn) M5.Speaker.tone(800, 60);
-        } else {
-          if (planeLives) --planeLives;
-          planeCombo = 0;
-          weaponLv = 1;
-          nextWeaponScore = planeScore + 40;
-          invUntil = now + 1500;
-          hitFlashUntil = now + 160;
-          spawnBurst(planeX, PLANE_CY, 0x07FF, 10);
-          if (soundOn) M5.Speaker.tone(200, 220);
-        }
-      }
-    }
-
-    // 道具拾取
-    for (auto& p : pickups) if (p.on) {
-      float mdx = planeX - p.x;
-      float mdy = (float)PLANE_CY - p.y;
-      if (mdx * mdx + mdy * mdy < 1600) {
-        p.x += mdx * 0.12f;
-        p.y += mdy * 0.12f;
-      } else {
-        p.y += 1.2f;
-      }
-      if (p.y > PH + 8) { p.on = false; continue; }
-      if (fabsf(planeX - p.x) < 14 && fabsf((float)PLANE_CY - p.y) < 16) {
-        p.on = false;
-        if (p.kind == 0) powerUntil = now + 8000;
-        else if (p.kind == 1) shieldUntil = now + 5000;
-        else if (p.kind == 2) {
-          if (planeLives < 3) ++planeLives;
-          else planeScore += 5;
-        } else {
-          if (planeBombs < 3) ++planeBombs;
-          else planeScore += 3;
-        }
-        if (soundOn) { M5.Speaker.tone(1568, 50); delay(60); M5.Speaker.tone(2093, 70); }
-      }
-    }
-
-    drawPlaneFrame(now);
-    if (planeLives == 0) return false;
-    delay(22);
-  }
-}
-
-static void runPlaneGame() {
-  planeQuit = false;
-  planeCalibrate();
-  if (planeQuit) return;
-  for (;;) {
-    planeRestart = false;
-    bool restart = playPlaneRound();
-    if (planeQuit) return;
-    if (!restart) break;
-  }
-  lastNewHi = (planeScore > planeHi);
-  if (lastNewHi) {
-    planeHi = planeScore;
+static void mbtiAnswer(uint8_t side) {
+  if (mbtiDone) { mbtiReset(); sfxClick(); drawMbti(); return; }
+  if (mbtiIdx >= MBTI_N) return;
+  if (side == 0) mbtiCnt[MBTI_Q[mbtiIdx].axis]++;
+  mbtiIdx++;
+  sfxClick();
+  if (mbtiIdx >= MBTI_N) {
+    for (int i = 0; i < 4; ++i)
+      mbtiCode[i] = (mbtiCnt[i] >= 2) ? MBTI_POLE[i][0][0] : MBTI_POLE[i][1][0];
+    mbtiCode[4] = 0;
+    mbtiDone = true;
     saveState();
+    if (soundOn) M5.Speaker.tone(1568, 80);
+    Serial.printf("[dice] mbti result=%s\n", mbtiCode);
+  } else {
+    Serial.printf("[dice] mbti q=%d\n", mbtiIdx);
   }
-  if (soundOn) {
-    M5.Speaker.tone(440, 150); delay(170);
-    M5.Speaker.tone(330, 150); delay(170);
-    M5.Speaker.tone(220, 260);
-  }
-  drawPlaneOver();
+  drawMbti();
 }
 
-/* ═════════════ 语音输入 ═════════════ */
-static const size_t MIC_CHUNK = 8000;       // 0.5s @16kHz
-static const size_t MIC_MAX = 16000 * 6;    // 6s
+static void mbtiEnter() {
+  app = APP_MBTI;
+  if (mbtiDone) { mbtiReset(); }
+  else if (mbtiIdx >= MBTI_N) { mbtiReset(); }
+  drawMbti();
+}
+
+/* ═════════════ GroveNFC 读写 ═════════════ */
+#define NFC_ADDR 0x28
+
+static bool nfcReady = false;
+static bool nfcHasCard = false;
+static uint8_t nfcUid[7];
+static uint8_t nfcUidLen = 0;
+static char nfcText[48] = "";
+static char nfcMsg[40] = "";
+static uint16_t nfcMsgColor = 0x6A7280;
+
+static bool nfcW(uint8_t reg, uint8_t v) {
+  return M5.Ex_I2C.writeRegister8((uint8_t)NFC_ADDR, (uint8_t)((reg << 1) & 0x7E), v, 100000);
+}
+
+static bool nfcR(uint8_t reg, uint8_t* v) {
+  *v = M5.Ex_I2C.readRegister8((uint8_t)NFC_ADDR, (uint8_t)(((reg << 1) & 0x7E) | 0x80), 100000);
+  return true;
+}
+
+static bool nfcProbe() {
+  static bool busUp = false;
+  if (!busUp) {
+    busUp = M5.Ex_I2C.begin();   // StickS3 Grove: SDA=9 SCL=10
+  }
+  if (!busUp) return false;
+  uint8_t v = 0;
+  if (!nfcR(0x37, &v)) return false;
+  return (v != 0x00 && v != 0xFF);
+}
+
+static void nfcInit() {
+  nfcW(0x01, 0x0F); delay(60);
+  nfcW(0x2A, 0x8D);
+  nfcW(0x2B, 0x3E);
+  nfcW(0x2C, 0x1E);
+  nfcW(0x2D, 0x00);
+  nfcW(0x15, 0x40);
+  nfcW(0x11, 0x3D);
+  nfcW(0x14, 0x03);
+}
+
+static bool nfcXfer(const uint8_t* s, uint8_t sl, uint8_t* r, uint8_t* rl, uint16_t to = 50) {
+  nfcW(0x0A, 0x80);
+  for (uint8_t i = 0; i < sl; ++i) nfcW(0x09, s[i]);
+  nfcW(0x01, 0x0C);
+  uint32_t t0 = millis();
+  uint8_t irq = 0;
+  while (millis() - t0 < to) {
+    if (!nfcR(0x04, &irq)) return false;
+    if (irq & 0x30) break;
+    delay(1);
+  }
+  if (!(irq & 0x20)) return false;
+  uint8_t n = 0;
+  if (!nfcR(0x0A, &n)) return false;
+  if (n > *rl) n = *rl;
+  for (uint8_t i = 0; i < n; ++i)
+    if (!nfcR(0x09, &r[i])) return false;
+  *rl = n;
+  return n > 0;
+}
+
+static bool nfcAnticoll(uint8_t sel, uint8_t* out, uint8_t* outLen) {
+  uint8_t f[2] = { sel, 0x20 };
+  uint8_t buf[8];
+  uint8_t bn = sizeof(buf);
+  if (!nfcXfer(f, 2, buf, &bn, 40) || bn < 5) return false;
+  *outLen = bn;
+  memcpy(out, buf, bn);
+  return true;
+}
+
+static bool nfcReadCard() {
+  if (!nfcReady) return false;
+  nfcInit();
+  uint8_t atqa[2];
+  uint8_t an = sizeof(atqa);
+  uint8_t req = 0x26;
+  if (!nfcXfer(&req, 1, atqa, &an, 30)) {
+    nfcHasCard = false;
+    return false;
+  }
+  uint8_t buf[8];
+  uint8_t bn = 0;
+  if (!nfcAnticoll(0x93, buf, &bn)) {
+    nfcHasCard = false;
+    return false;
+  }
+  if (buf[0] == 0x88) {          // 7 字节 UID 级联
+    uint8_t b2[8];
+    uint8_t b2n = 0;
+    if (!nfcAnticoll(0x95, b2, &b2n) || b2n < 5) {
+      nfcHasCard = false;
+      return false;
+    }
+    nfcUid[0] = buf[1];
+    nfcUid[1] = buf[2];
+    nfcUid[2] = buf[3];
+    nfcUid[3] = b2[0];
+    nfcUid[4] = b2[1];
+    nfcUid[5] = b2[2];
+    nfcUid[6] = b2[3];
+    nfcUidLen = 7;
+  } else {
+    memcpy(nfcUid, buf, 4);
+    nfcUidLen = 4;
+  }
+  nfcHasCard = true;
+  return true;
+}
+
+// 读 NTAG 第 4 页起的 NDEF 文本（一条短消息）
+static bool nfcReadText() {
+  nfcText[0] = 0;
+  if (!nfcHasCard || nfcUidLen != 7) return false;
+  uint8_t f[2] = { 0x30, 0x04 };
+  uint8_t d[16];
+  uint8_t dn = sizeof(d);
+  if (!nfcXfer(f, 2, d, &dn, 60) || dn < 8) return false;
+  int p = 0;
+  while (p < dn && d[p] != 0x03 && d[p] != 0x00) ++p;
+  if (p >= dn || d[p] != 0x03) return false;
+  int len = d[p + 1];
+  int rp = p + 2;
+  if (len > 0 && rp + 2 < dn && (d[rp] & 0x07) != 0) {
+    int status = d[rp + 3];
+    int lang = status & 0x3F;
+    int tp = rp + 4 + lang;
+    int tl = d[rp + 2] - 1 - lang;
+    if (tl > 0 && tp + tl <= dn && tl < (int)sizeof(nfcText)) {
+      memcpy(nfcText, d + tp, tl);
+      nfcText[tl] = 0;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool nfcWriteText() {
+  if (!nfcHasCard || nfcUidLen != 7) return false;
+  const char* txt = "M5StickS3";
+  int tl = strlen(txt);
+  uint8_t msg[32];
+  int n = 0;
+  msg[n++] = 0xD1;                 // MB/ME + TNF well-known
+  msg[n++] = 0x01;                 // type length
+  msg[n++] = (uint8_t)(tl + 3);    // payload length
+  msg[n++] = 'T';                  // text record
+  msg[n++] = 0x02;                 // UTF-8 + lang len 2
+  msg[n++] = 'e';
+  msg[n++] = 'n';
+  memcpy(msg + n, txt, tl);
+  n += tl;
+
+  uint8_t page[24];
+  int pn = 0;
+  page[pn++] = 0x03;
+  page[pn++] = (uint8_t)n;
+  memcpy(page + pn, msg, n);
+  pn += n;
+  page[pn++] = 0xFE;
+  while (pn % 4) page[pn++] = 0x00;
+
+  for (int i = 0; i < pn; i += 4) {
+    uint8_t dummy[4];
+    uint8_t dl = sizeof(dummy);
+    uint8_t f[6] = { 0xA2, (uint8_t)(4 + i / 4), page[i], page[i + 1], page[i + 2], page[i + 3] };
+    if (!nfcXfer(f, 6, dummy, &dl, 60)) return false;
+  }
+  return true;
+}
+
+static void drawNfc() {
+  M5.Lcd.setRotation(0);
+  M5.Lcd.fillScreen(0x000000);
+  M5.Lcd.fillGradientRect(0, 0, PW, 26, 0x2945, 0x000000,
+                          lgfx::v1::fill_style_t::vertical_linear);
+  M5.Lcd.drawFastHLine(0, 25, PW, 0xFD20);
+  cnDraw(8, 3, "NFC 读写", 0xFFFFFF, true);
+  M5.Lcd.fillCircle(122, 12, 4, nfcReady ? 0x39E75F : 0xFD8040);
+
+  if (!nfcReady) {
+    M5.Lcd.drawCircle(PW / 2, 74, 24, 0x3A4A60);
+    M5.Lcd.drawCircle(PW / 2, 74, 30, 0x243244);
+    cnDrawCenterAt(PW / 2, 66, "NFC", 0x5A6A80, true);
+    cnDrawCenterAt(PW / 2, 116, "未检测到模块", 0xFD8040, false);
+    cnDrawCenterAt(PW / 2, 140, "接 Grove 口", 0x9AA3B2, false);
+    cnDrawCenterAt(PW / 2, 158, "(PORT.A  SDA9 SCL10)", 0x556070, false);
+    cnDrawCenterAt(PW / 2, 200, "A 重新检测", 0xEAF2FF, false);
+    cnDrawCenterAt(PW / 2, 224, "长按B 返回", 0x4A5260, false);
+    return;
+  }
+
+  // 卡片图标
+  M5.Lcd.drawRoundRect(18, 34, 99, 52, 8, 0x2A3648);
+  M5.Lcd.fillRoundRect(18, 34, 99, 14, 8, 0x1A2430);
+  M5.Lcd.fillCircle(26, 41, 3, 0xFD20);
+
+  if (nfcHasCard) {
+    char b[40];
+    b[0] = 0;
+    for (int i = 0; i < nfcUidLen; ++i) {
+      char t[4];
+      snprintf(t, sizeof(t), "%02X%s", nfcUid[i], (i + 1 < nfcUidLen) ? " " : "");
+      strncat(b, t, sizeof(b) - strlen(b) - 1);
+    }
+    cnDrawCenterAt(PW / 2, 56, b, 0xEAF2FF, false);
+    cnDrawCenterAt(PW / 2, 74, nfcUidLen == 7 ? "NTAG / 7字节" : "Mifare / 4字节", 0x7A8698, false);
+    if (nfcText[0]) {
+      M5.Lcd.fillRoundRect(8, 92, PW - 16, 44, 6, 0x101018);
+      M5.Lcd.drawRoundRect(8, 92, PW - 16, 44, 6, 0x243244);
+      cnDrawWrapped(nfcText, 14, 98, 107, 17, 0x8FE0A0, false);
+    } else {
+      cnDrawCenterAt(PW / 2, 110, "无文本记录", 0x556070, false);
+    }
+  } else {
+    cnDrawCenterAt(PW / 2, 56, "未检测到卡片", 0x7A8698, false);
+    cnDrawCenterAt(PW / 2, 74, "贴到感应区", 0x556070, false);
+  }
+
+  cnDrawCenterAt(PW / 2, 148, nfcMsg, nfcMsgColor, false);
+
+  cnDrawCenterAt(PW / 2, 178, "A 读卡", 0xEAF2FF, false);
+  cnDrawCenterAt(PW / 2, 196, "长按A 写入文本", 0x9AA3B2, false);
+  cnDrawCenterAt(PW / 2, 214, "长按B 返回", 0x4A5260, false);
+}
+
+static void nfcEnter() {
+  app = APP_NFC;
+  nfcReady = nfcProbe();
+  nfcHasCard = false;
+  nfcText[0] = 0;
+  snprintf(nfcMsg, sizeof(nfcMsg), "%s", nfcReady ? "模块就绪" : "无模块");
+  nfcMsgColor = nfcReady ? 0x39E75F : 0xFD8040;
+  drawNfc();
+  Serial.printf("[dice] nfc probe=%d\n", nfcReady ? 1 : 0);
+}
+
+/* ═════════════ 语音输入棒（USB 麦 + HID 键盘） ═════════════ */
+static USBAudioCard usbMic(16000, UAC_BPS_16, UAC_SPK_NONE, UAC_MIC_MONO);
+static USBHIDKeyboard usbKb;
+
+static const size_t MIC_CHUNK = 1600;       // 0.1s @16kHz
+static const size_t MIC_MAX = 16000 * 8;    // 8s
 static int16_t* micBuf = nullptr;
 static volatile size_t micDone = 0;
 static volatile bool micActive = false;
 static bool voiceRec = false;
 static uint32_t voiceWarmUntil = 0;
 static uint32_t voiceStartMs = 0;
-static uint32_t voiceSentMs = 0;
-static size_t voiceSentSamples = 0;
+static size_t voicePushed = 0;
 static uint32_t voiceLastDraw = 0;
 static char voiceText[96] = "";
 static uint32_t voiceTextAt = 0;
@@ -2033,6 +1491,9 @@ static uint32_t hostSeenMs = 0;
 static bool voiceWaiting = false;
 static uint8_t wave[48];
 static uint8_t waveIdx = 0;
+static uint8_t voiceLevel = 0;
+static bool usbMicOn = false;
+static bool usbHidOn = false;
 
 static void micReleaseCb(void*, void*, size_t len) {
   if (!micActive) return;
@@ -2063,85 +1524,94 @@ static void updateWave() {
   for (size_t i = from; i < micDone; i += 8, ++cnt) rms += abs(micBuf[i]);
   rms = cnt ? rms / cnt : 0;
   int h = (int)(rms / 18.0f);
-  if (h > 24) h = 24;
+  if (h > 28) h = 28;
+  voiceLevel = (uint8_t)h;
   wave[waveIdx] = (uint8_t)h;
   waveIdx = (waveIdx + 1) % 48;
 }
 
-static void drawVoice() {
+static void drawMicApp() {
   M5.Lcd.setRotation(0);
-  M5.Lcd.fillScreen(0x05070B);
-
+  M5.Lcd.fillScreen(0x000000);
+  M5.Lcd.fillGradientRect(0, 0, PW, 26, 0x2945, 0x000000,
+                          lgfx::v1::fill_style_t::vertical_linear);
+  M5.Lcd.drawFastHLine(0, 25, PW, 0xFD20);
+  cnDraw(8, 3, "语音输入棒", 0xFFFFFF, true);
   bool hostOn = hostSeenMs && (millis() - hostSeenMs < 5000);
-  cnDraw(10, 3, "语音输入", C_TEXT, true);
   M5.Lcd.fillCircle(122, 12, 4, hostOn ? 0x39E75F : 0xFD8040);
 
-  // 录音圆钮
-  int cx = PW / 2, cy = 76, R = 30;
-  uint16_t ring = voiceRec ? 0xFF4040
-                : (voiceWaiting ? 0xFDCB60
-                : (voiceText[0] ? 0x39E75F : 0x4FD1FF));
-  M5.Lcd.fillCircle(cx, cy, R + 6, 0x0B1118);
-  M5.Lcd.drawCircle(cx, cy, R + 4, 0x1C2836);
+  // 麦克风圆钮
+  int cx = PW / 2, cy = 62, R = 26;
+  uint16_t ring = voiceRec ? 0xFF4040 : (voiceWaiting ? 0xFDCB60 : 0xFD20);
+  M5.Lcd.fillCircle(cx, cy, R + 5, 0x0B1118);
+  M5.Lcd.drawCircle(cx, cy, R + 3, 0x1C2836);
   if (voiceRec) {
     int pr = R + 8 + (int)(3.0f * sinf(millis() / 120.0f));
     M5.Lcd.drawCircle(cx, cy, pr, 0x5A2020);
   }
   M5.Lcd.fillCircle(cx, cy, R, 0x101820);
   M5.Lcd.drawCircle(cx, cy, R, ring);
-  M5.Lcd.drawCircle(cx, cy, R - 1, ring);
-  drawMicIcon(cx - 12, cy - 15, ring);
+  drawMicIcon(cx - 6, cy - 11, ring);
 
-  // 状态
-  char b[24];
+  char b[28];
+  uint16_t sc = 0xE8EDF5;
   if (voiceRec) {
     snprintf(b, sizeof(b), "录音 %.1fs", (millis() - voiceStartMs) / 1000.0f);
-    cnDrawCenterAt(PW / 2, 112, b, 0xFF7070, false);
+    sc = 0xFF7070;
   } else if (millis() < voiceWarmUntil) {
-    cnDrawCenterAt(PW / 2, 112, "麦克风预热", 0xB8C2D4, false);
+    snprintf(b, sizeof(b), "麦克风预热");
+    sc = 0xB8C2D4;
   } else if (voiceWaiting) {
-    cnDrawCenterAt(PW / 2, 112, "转写中…", 0xFDCB60, false);
+    snprintf(b, sizeof(b), "转写中…");
+    sc = 0xFDCB60;
   } else if (voiceText[0] && millis() - voiceTextAt < 8000) {
-    cnDrawCenterAt(PW / 2, 112, "识别完成", 0x39E75F, false);
+    snprintf(b, sizeof(b), "识别完成");
+    sc = 0x39E75F;
   } else {
-    cnDrawCenterAt(PW / 2, 112, "按住A说话", 0xE8EDF5, false);
+    snprintf(b, sizeof(b), "按住A说话");
+  }
+  cnDrawCenterAt(PW / 2, 96, b, sc, false);
+
+  // 电平条
+  M5.Lcd.drawRect(20, 112, 95, 8, 0x2A2A32);
+  if (voiceRec) {
+    int lvl = voiceLevel;
+    if (lvl > 28) lvl = 28;
+    M5.Lcd.fillRect(22, 114, lvl * 3, 4, 0xFD20);
   }
 
-  // 波形
-  for (int i = 0; i < 48; ++i) {
-    uint8_t h = wave[(waveIdx + i) % 48];
-    int bh = (voiceRec ? (h / 2 + 1) : 1);
-    int x = 16 + i * 2;
-    M5.Lcd.drawFastVLine(x, 140 - bh, bh * 2, voiceRec ? 0x4FD1FF : 0x1C2836);
-  }
-  M5.Lcd.drawFastHLine(16, 140, 96, 0x141E2A);
+  // USB 状态
+  cnDrawCenterAt(PW / 2, 128,
+                 usbMicOn ? "USB 麦克风已就绪" : "USB 麦克风未就绪",
+                 usbMicOn ? 0x39E75F : 0xFD8040, false);
 
   // 识别卡片
-  M5.Lcd.fillRoundRect(8, 152, 119, 52, 6, 0x0E141C);
-  M5.Lcd.drawRoundRect(8, 152, 119, 52, 6, 0x243244);
-  cnDraw(14, 154, "识别", 0x6A7280, false);
+  M5.Lcd.fillRoundRect(8, 146, PW - 16, 50, 6, 0x101018);
+  M5.Lcd.drawRoundRect(8, 146, PW - 16, 50, 6, 0x2A2A32);
+  cnDraw(14, 149, "识别", 0x7A8698, false);
   if (voiceText[0]) {
-    cnDrawWrapped(voiceText, 14, 172, 107, 16, 0xEAF2FF, false);
+    cnDrawWrapped(voiceText, 14, 166, 107, 16, 0xEAF2FF, false);
   } else {
-    cnDraw(14, 172, voiceWaiting ? "转写中…" : "等待说话…", 0x556070, false);
+    cnDraw(14, 166, voiceWaiting ? "转写中…" : "等待说话…", 0x556070, false);
   }
 
-  cnDrawCenterAt(PW / 2, 208, "按住A 松开发送", 0x9AA6B8, false);
-  cnDrawCenterAt(PW / 2, 223, hostOn ? "电脑已连接" : "启动电脑端脚本",
-                 hostOn ? 0x39E75F : 0xFD8040, false);
+  cnDrawCenterAt(PW / 2, 204, "按住A 说话", 0xD8D8D8, false);
+  cnDrawCenterAt(PW / 2, 220, usbHidOn ? "B 键粘贴 (Cmd+V)" : "B 键复制粘贴",
+                 usbHidOn ? 0x9AA3B2 : 0x556070, false);
 }
 
-
 static void voiceEnter() {
-  app = APP_VOICE;
+  app = APP_MIC;
   if (!M5.Mic.isRunning()) {
     M5.Mic.setBufferReleaseCallback(nullptr, micReleaseCb);
     M5.Mic.begin();
   }
-  voiceWarmUntil = millis() + 1100;
+  voiceWarmUntil = millis() + 900;
   voiceRec = false;
-  voiceSentMs = 0;
-  drawVoice();
+  voiceWaiting = false;
+  voiceText[0] = 0;
+  drawMicApp();
+  Serial.printf("[dice] mic usb=%d hid=%d\n", usbMicOn ? 1 : 0, usbHidOn ? 1 : 0);
 }
 
 static void voiceStart() {
@@ -2159,12 +1629,13 @@ static void voiceStart() {
   voiceRec = true;
   voiceWaiting = false;
   voiceText[0] = 0;
+  voicePushed = 0;
   memset(wave, 0, sizeof(wave));
   waveIdx = 0;
   voiceStartMs = millis();
   voiceLastDraw = 0;
   if (soundOn) M5.Speaker.tone(1200, 30);
-  drawVoice();
+  drawMicApp();
 }
 
 static void voiceStop() {
@@ -2172,8 +1643,6 @@ static void voiceStop() {
   micActive = false;
   voiceRec = false;
   size_t n = micDone;
-  voiceSentSamples = n;
-  voiceSentMs = millis();
   voiceWaiting = true;
   if (soundOn) M5.Speaker.tone(800, 40);
   if (n > 1600) {
@@ -2181,7 +1650,7 @@ static void voiceStop() {
     Serial.write((const uint8_t*)micBuf, n * 2);
     Serial.flush();
   }
-  drawVoice();
+  drawMicApp();
 }
 
 static void voiceSelfTest() {
@@ -2205,33 +1674,43 @@ static void voiceSelfTest() {
   Serial.printf("[voice] selftest samples=%d rms=%u\n", done ? 8000 : 0, (unsigned)rms);
 }
 
+// HID 键盘：Cmd+V 粘贴
+static void hidPaste() {
+  if (!usbHidOn) { Serial.println("[dice] hid off"); return; }
+  usbKb.press(KEY_LEFT_GUI);
+  delay(12);
+  usbKb.press('v');
+  delay(18);
+  usbKb.releaseAll();
+  if (soundOn) M5.Speaker.tone(1800, 25);
+  Serial.println("[dice] hid paste");
+}
+
+
 static void drawApp() {
   if (settingsOpen) { drawSettings(); return; }
   switch (app) {
     case APP_MENU:  drawMenu(); break;
     case APP_DICE:  drawAll(); break;
     case APP_TOOLS: drawTools(); break;
-    case APP_PLANE: drawPlaneOver(); break;
-    case APP_VOICE: drawVoice(); break;
+    case APP_MBTI: drawMbti(); break;
+    case APP_NFC:  drawNfc(); break;
+    case APP_MIC:  drawMicApp(); break;
   }
 }
 
 static void enterApp(uint8_t idx) {
-  App target = (App)MENU_APPS[idx & 3];
+  App target = (App)MENU_APPS[idx % 5];
   if (target == APP_DICE) {
     app = APP_DICE;
     drawAll();
   } else if (target == APP_TOOLS) {
     app = APP_TOOLS;
     toolEnter();
-  } else if (target == APP_PLANE) {
-    app = APP_PLANE;
-    runPlaneGame();
-    if (planeQuit) {
-      app = APP_MENU;
-      menuSel = menuPos((App)APP_PLANE);
-      drawMenu();
-    }
+  } else if (target == APP_MBTI) {
+    mbtiEnter();
+  } else if (target == APP_NFC) {
+    nfcEnter();
   } else {
     voiceEnter();
   }
@@ -2672,11 +2151,10 @@ static void clearStats() {
 
 static void printState() {
   Serial.printf("[dice] state mode=%d players=%d cur=%d vol=%d snd=%d vc=%d page=%d "
-                "hist=%d app=%d menu=%d tool=%d bpm=%d sw=%lu hi=%u sk=%d pd=%d sips=[",
+                "hist=%d app=%d menu=%d tool=%d bpm=%d sw=%lu sk=%d mbti=%s sips=[",
                 (int)mode, playerCount, curPlayer, volumePct, soundOn ? 1 : 0,
                 voiceOn ? 1 : 0, boardPage, histCount, (int)app, menuSel,
-                (int)tool, bpm, (unsigned long)swElapsed(), planeHi,
-                (int)settingsKind, planeDiff);
+                (int)tool, bpm, (unsigned long)swElapsed(), (int)settingsKind, mbtiCode);
   for (int i = 0; i < playerCount; ++i)
     Serial.printf("%d%s", sips[i], i + 1 < playerCount ? "," : "");
   Serial.println("]");
@@ -2713,7 +2191,7 @@ static void handleSerial() {
     if (strncmp(line, "[host]", 6) == 0 || strncmp(line, "[ack]", 5) == 0) {
       hostSeenMs = millis();
       if (strncmp(line, "[ack]", 5) == 0) voiceWaiting = true;
-      if (app == APP_VOICE) drawVoice();
+      if (app == APP_MIC) drawMicApp();
       if (strncmp(line, "[host]", 6) == 0) Serial.println("[voice] hello");
       return;
     }
@@ -2725,7 +2203,7 @@ static void handleSerial() {
       voiceTextAt = millis();
       voiceWaiting = false;
       hostSeenMs = millis();
-      if (app == APP_VOICE) drawVoice();
+      if (app == APP_MIC) drawMicApp();
       Serial.println("[voice] text ok");
     }
     return;
@@ -2733,6 +2211,27 @@ static void handleSerial() {
 
   int c = Serial.read();
   if (c == 'C') { receiveCards(); return; }
+
+  if (c == 'I') {
+    Serial.printf("[dice] boot ok v4.0 board=%d players=%d cur=%d vol=%d snd=%d vc=%d\n",
+                  (int)M5.getBoard(), playerCount, curPlayer, volumePct,
+                  soundOn ? 1 : 0, voiceOn ? 1 : 0);
+    Serial.printf("[dice] spiffs=%d cards=%d/%d\n", fsOk ? 1 : 0, nTruth, nDare);
+    return;
+  }
+  if (c == 'Y') { mbtiReset(); mbtiEnter(); Serial.println("[dice] mbti start"); return; }
+  if (c == 'y') { mbtiAnswer(0); return; }
+  if (c == 'x') { mbtiAnswer(1); return; }
+  if (c == 'N') { nfcEnter(); return; }
+  if (c == 'M') { voiceEnter(); return; }
+  if (c == 'h') { hidPaste(); return; }
+  if (c == 'Z') { Serial.println("[dice] reboot"); delay(60); ESP.restart(); }
+  if (c == 'D') {
+    Serial.println("[dice] download mode");
+    delay(120);
+    REG_WRITE(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
+    esp_restart();
+  }
 
   if (c == 'r' && app == APP_DICE && mode != M_BOARD && !rolling && !settingsOpen) {
     doRoll();
@@ -2742,7 +2241,7 @@ static void handleSerial() {
       app = settingsReturn;
       drawApp();
     } else if (app == APP_MENU) {
-      menuSel = (menuSel + 1) % 4;
+      menuSel = (menuSel + 1) % 5;
       drawMenu();
       Serial.printf("[dice] menu=%d\n", menuSel);
     } else if (app == APP_DICE) {
@@ -2751,14 +2250,20 @@ static void handleSerial() {
       tool = (Tool)((tool + 1) % T_COUNT);
       toolEnter();
       Serial.printf("[dice] tool=%d\n", (int)tool);
-    } else if (app == APP_PLANE) {
-      app = APP_MENU;
-      menuSel = menuPos((App)APP_PLANE);
-      drawMenu();
-      Serial.println("[dice] app=0");
+    } else if (app == APP_MBTI) {
+      mbtiAnswer(1);
+    } else if (app == APP_NFC) {
+      nfcHasCard = false;
+      nfcText[0] = 0;
+      snprintf(nfcMsg, sizeof(nfcMsg), "已清除");
+      nfcMsgColor = 0x7A8698;
+      drawNfc();
+    } else if (app == APP_MIC) {
+      hidPaste();
     } else {
+      App prev = app;
       app = APP_MENU;
-      menuSel = menuPos((App)APP_VOICE);
+      menuSel = menuPos(prev);
       drawMenu();
       Serial.println("[dice] app=0");
     }
@@ -2783,7 +2288,7 @@ static void handleSerial() {
       settingsOpen = false;
       app = settingsReturn;
     } else {
-      settingsKind = (app == APP_PLANE) ? SK_PLANE : SK_DICE;
+      settingsKind = SK_DICE;
       settingsReturn = app;
       settingsOpen = true;
     }
@@ -2791,16 +2296,12 @@ static void handleSerial() {
     else drawApp();
     Serial.printf("[dice] settings=%d sk=%d\n", settingsOpen ? 1 : 0, (int)settingsKind);
   } else if (c == 'G' && !rolling) {
-    settingsKind = SK_PLANE;
+    settingsKind = SK_DICE;
     settingsReturn = app;
     settingsOpen = true;
     settingsItem = 0;
     drawSettings();
     Serial.println("[dice] settings=1 sk=1");
-  } else if (c == 'g') {
-    planeDiff = (planeDiff + 1) % 3;
-    saveState();
-    Serial.printf("[dice] diff=%d\n", planeDiff);
   } else if (c == 'k' && app == APP_DICE && mode != M_BOARD && !rolling && !settingsOpen) {
     skipPlayer();
   } else if (c == 'm' && !rolling) {
@@ -2809,7 +2310,7 @@ static void handleSerial() {
     drawMenu();
     Serial.println("[dice] app=0");
   } else if (c == 'n' && !rolling && app == APP_MENU) {
-    menuSel = (menuSel + 1) % 4;
+    menuSel = (menuSel + 1) % 5;
     drawMenu();
     Serial.printf("[dice] menu=%d\n", menuSel);
   } else if (c == 'e' && !rolling && app == APP_MENU) {
@@ -2988,6 +2489,16 @@ void setup() {
   cfg.internal_spk = true;
   cfg.serial_baudrate = 0;
   M5.begin(cfg);
+  drawGfx = &M5.Lcd;   // 全局构造期无法取 &M5.Lcd，这里补上
+
+  // USB 复合设备：CDC 串口 + USB 麦克风 + HID 键盘
+  Serial.begin(115200);
+  USB.productName("M5 Voice Stick");
+  USB.manufacturerName("M5Stack");
+  usbMicOn = usbMic.begin();
+  usbKb.begin();
+  usbHidOn = true;
+  USB.begin();
   Serial.setRxBufferSize(2048);
   Serial.begin(115200);
 
@@ -3001,7 +2512,7 @@ void setup() {
   loadState();
   applyVolume();
 
-  Serial.printf("[dice] boot ok v3.14 board=%d players=%d cur=%d vol=%d snd=%d vc=%d\n",
+  Serial.printf("[dice] boot ok v4.0 board=%d players=%d cur=%d vol=%d snd=%d vc=%d\n",
                 (int)M5.getBoard(), playerCount, curPlayer, volumePct,
                 soundOn ? 1 : 0, voiceOn ? 1 : 0);
 
@@ -3033,7 +2544,7 @@ void loop() {
   handleSerial();
 
   static App prevApp = APP_MENU;
-  if (prevApp == APP_VOICE && app != APP_VOICE) voiceExit();
+  if (prevApp == APP_MIC && app != APP_MIC) voiceExit();
   prevApp = app;
 
   static uint32_t lastBeat = 0;
@@ -3086,7 +2597,7 @@ void loop() {
           sfxClick();
           drawSettings();
         } else if (app == APP_MENU) {
-          menuSel = (menuSel + 1) % 4;
+          menuSel = (menuSel + 1) % 5;
           sfxClick();
           drawMenu();
         } else if (app == APP_DICE) {
@@ -3095,13 +2606,20 @@ void loop() {
           tool = (Tool)((tool + 1) % T_COUNT);
           sfxClick();
           toolEnter();
-        } else if (app == APP_PLANE) {
-          app = APP_MENU;
-          menuSel = menuPos((App)APP_PLANE);
-          drawMenu();
+        } else if (app == APP_MBTI) {
+          mbtiAnswer(1);
+        } else if (app == APP_NFC) {
+          nfcHasCard = false;
+          nfcText[0] = 0;
+          snprintf(nfcMsg, sizeof(nfcMsg), "已清除");
+          nfcMsgColor = 0x7A8698;
+          drawNfc();
+        } else if (app == APP_MIC) {
+          hidPaste();
         } else {
+          App prev = app;
           app = APP_MENU;
-          menuSel = menuPos((App)APP_VOICE);
+          menuSel = menuPos(prev);
           drawMenu();
         }
       }
@@ -3115,12 +2633,20 @@ void loop() {
     return;
   }
 
-  // 语音录音刷新（电平/计时，6 秒自动停止）
-  if (!rolling && app == APP_VOICE && voiceRec && millis() - voiceLastDraw > 80) {
-    voiceLastDraw = millis();
+  // 语音棒：电平 + 推流到 USB 麦克风
+  if (!rolling && app == APP_MIC && voiceRec) {
     updateWave();
-    drawVoice();
-    if (millis() - voiceStartMs > 5900) voiceStop();
+    if (usbMicOn && micDone > voicePushed) {
+      size_t n = micDone - voicePushed;
+      if (n > 1600) n = 1600;
+      usbMic.write(micBuf + voicePushed, (uint16_t)(n * 2));
+      voicePushed += n;
+    }
+    if (millis() - voiceLastDraw > 80) {
+      voiceLastDraw = millis();
+      drawMicApp();
+    }
+    if (millis() - voiceStartMs > 7900) voiceStop();
   }
 
   // 工具运行态刷新
@@ -3215,16 +2741,43 @@ void loop() {
           tapTempo();
         }
       }
-    } else if (app == APP_PLANE) {
-      if (M5.BtnA.wasPressed()) {
-        runPlaneGame();
-        if (planeQuit) {
-          app = APP_MENU;
-          menuSel = menuPos((App)APP_PLANE);
-          drawMenu();
+    } else if (app == APP_MBTI) {
+      if (M5.BtnA.wasPressed()) mbtiAnswer(0);
+    } else if (app == APP_NFC) {
+      if (M5.BtnA.pressedFor(700) && !aLongUsed) {
+        aLongUsed = true;
+        if (!nfcReady) {
+          nfcReady = nfcProbe();
+          snprintf(nfcMsg, sizeof(nfcMsg), nfcReady ? "模块就绪" : "无模块");
+          nfcMsgColor = nfcReady ? 0x39E75F : 0xFD8040;
+        } else if (nfcReadCard()) {
+          nfcReadText();
+          bool w = nfcWriteText();
+          snprintf(nfcMsg, sizeof(nfcMsg), w ? "写入成功" : "写入失败");
+          nfcMsgColor = w ? 0x39E75F : 0xFD8040;
+        } else {
+          snprintf(nfcMsg, sizeof(nfcMsg), "没有卡片");
+          nfcMsgColor = 0xFD8040;
         }
+        sfxClick();
+        drawNfc();
+      } else if (M5.BtnA.wasReleased() && !aLongUsed) {
+        if (!nfcReady) {
+          nfcReady = nfcProbe();
+          snprintf(nfcMsg, sizeof(nfcMsg), nfcReady ? "模块就绪" : "无模块");
+          nfcMsgColor = nfcReady ? 0x39E75F : 0xFD8040;
+        } else if (nfcReadCard()) {
+          nfcReadText();
+          snprintf(nfcMsg, sizeof(nfcMsg), nfcText[0] ? "已读卡片" : "已读 UID");
+          nfcMsgColor = 0x39E75F;
+        } else {
+          snprintf(nfcMsg, sizeof(nfcMsg), "没有卡片");
+          nfcMsgColor = 0xFD8040;
+        }
+        sfxClick();
+        drawNfc();
       }
-    } else if (app == APP_VOICE) {
+    } else if (app == APP_MIC) {
       if (M5.BtnA.wasPressed()) voiceStart();
       if (M5.BtnA.wasReleased()) voiceStop();
     }
