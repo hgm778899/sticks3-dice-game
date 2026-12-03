@@ -1,6 +1,6 @@
 /*
  * ─────────────────────────────────────────────────────────────
- *  StickS3 骰子喝酒 · v3.9
+ *  StickS3 骰子喝酒 · v3.10
  * ─────────────────────────────────────────────────────────────
  *
  *  硬件 : M5Stack StickS3 (K150)
@@ -15,7 +15,7 @@
  *    · A+B 组合键 跳过当前玩家
  *    · B键短按  切换模式 / B键长按 设置（人数、音量、音效、播报）
  *
- *  v3.9 新增 :
+ *  v3.10 新增 :
  *    · 语音播报：预录中文片段拼接（玩家/口数/酒种/特殊结果），离线即时
  *    · 设置页增加「播报」开关，音量统一控制，掉电保存
  *
@@ -914,25 +914,31 @@ static void drawMenuIconLine(int i, int x, int y, uint16_t c) {
 
 static void drawMenu() {
   M5.Lcd.setRotation(0);
-  M5.Lcd.fillScreen(0x0A0C10);
+  M5.Lcd.fillScreen(0x0000);
 
-  cnDraw(10, 6, "应用", 0x8A93A0, false);
+  M5.Lcd.fillGradientRect(0, 0, PW, 34, 0x2945, 0x0000,
+                          lgfx::v1::fill_style_t::vertical_linear);
+  M5.Lcd.drawFastHLine(0, 33, PW, 0xFD20);
+  cnDraw(10, 6, "应用", 0xFFFFFF, true);
   drawBatteryPortrait();
-  M5.Lcd.drawFastHLine(0, 30, PW, 0x1A1E26);
 
   static const char* names[4] = { "骰子喝酒", "工具包", "飞机大战", "语音输入" };
   for (int i = 0; i < 4; ++i) {
-    int y = 40 + i * 46;
+    int y = 42 + i * 44;
     bool sel = (i == menuSel);
-    if (sel) M5.Lcd.fillRoundRect(8, y + 11, 3, 18, 1, 0x4FD1FF);
-    uint16_t ic = sel ? 0x4FD1FF : 0x9AA3B2;
-    uint16_t tc = sel ? 0xEAF2FF : 0xC2C9D4;
+    M5.Lcd.fillRect(0, y, PW, 40, 0x0000);
+    if (sel) {
+      M5.Lcd.fillRect(6, y, PW - 12, 40, 0x18E3);
+      M5.Lcd.fillRect(6, y, 3, 40, 0xFD20);
+    }
+    uint16_t ic = sel ? 0xFD20 : 0x9CF3;
+    uint16_t tc = sel ? 0xFFFFFF : 0xC8C8C8;
     drawMenuIconLine(i, 20, y + 10, ic);
     cnDraw(48, y + 11, names[i], tc, false);
-    if (sel) cnDrawRight(122, y + 11, ">", 0x4FD1FF, false);
-    M5.Lcd.drawFastHLine(0, y + 42, PW, 0x14171D);
+    if (sel) cnDrawRight(122, y + 11, ">", 0xFD20, false);
+    M5.Lcd.drawFastHLine(0, y + 41, PW, 0x2124);
   }
-  cnDrawCenterAt(PW / 2, 220, "B换项  A进入", 0x6A7280, false);
+  cnDrawCenterAt(PW / 2, 220, "B换项  A进入", 0x8410, false);
 }
 
 /* ═════════════ 工具包 ═════════════ */
@@ -1478,7 +1484,11 @@ static bool playPlaneRound() {
         aLongHeld = false;
       }
       if (M5.BtnB.wasPressed()) pauseBAt = now;
-      if (M5.BtnB.pressedFor(800)) { planeQuit = true; return false; }
+      if (M5.BtnB.pressedFor(800)) {
+        planeQuit = true;
+        bLongUsed = true;          // 防止松手后主循环误开设置
+        return false;
+      }
       if (pauseBAt && M5.BtnB.wasReleased() && !aLongHeld) {
         planeRestart = true;
         return true;
@@ -1489,7 +1499,11 @@ static bool playPlaneRound() {
 
     if (M5.BtnA.isPressed() && M5.BtnB.isPressed()) {
       if (!bothSince) bothSince = now;
-      else if (now - bothSince > 800) { planeQuit = true; return false; }
+      else if (now - bothSince > 800) {
+        planeQuit = true;
+        bLongUsed = true;          // 防止松手后主循环误开设置
+        return false;
+      }
     } else {
       bothSince = 0;
     }
@@ -2701,7 +2715,7 @@ void setup() {
   loadState();
   applyVolume();
 
-  Serial.printf("[dice] boot ok v3.9 board=%d players=%d cur=%d vol=%d snd=%d vc=%d\n",
+  Serial.printf("[dice] boot ok v3.10 board=%d players=%d cur=%d vol=%d snd=%d vc=%d\n",
                 (int)M5.getBoard(), playerCount, curPlayer, volumePct,
                 soundOn ? 1 : 0, voiceOn ? 1 : 0);
 

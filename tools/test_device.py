@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""设备回归测试 v3.9 (烧录后跑): python3 tools/test_device.py [port]
+"""设备回归测试 v3.10 (烧录后跑): python3 tools/test_device.py [port]
 
 覆盖:
   1. 开机 & 板卡识别 & 题库加载
@@ -144,7 +144,7 @@ def main():
     for attempt in range(3):
         dev.reset()
         try:
-            dev.expect(r"boot ok v3\.9 board=26 players=(\d+) cur=(\d+) vol=(\d+) snd=([01])", 12)
+            dev.expect(r"boot ok v3\.10 board=26 players=(\d+) cur=(\d+) vol=(\d+) snd=([01])", 12)
             m2 = dev.expect(r"spiffs=(\d) cards=(\d+)/(\d+)", 25)
             booted = True
             break
@@ -152,7 +152,7 @@ def main():
             print("  (boot retry %d)" % (attempt + 1))
             time.sleep(0.6)
     check(booted and m2 and m2.group(1) == "1" and (int(m2.group(2)) + int(m2.group(3))) > 0,
-          "boot v3.9, board=26, spiffs ok, cards=%s/%s"
+          "boot v3.10, board=26, spiffs ok, cards=%s/%s"
           % (m2.group(2) if m2 else "?", m2.group(3) if m2 else "?"))
     time.sleep(2.6)
 
@@ -410,7 +410,7 @@ def main():
     dev.expect(r"players=3")
     snap = dev.state()
     dev.reset()
-    dev.expect(r"boot ok v3\.9 board=26", 12)
+    dev.expect(r"boot ok v3\.10 board=26", 12)
     time.sleep(2.6)
     st = dev.state()
     check(st["players"] == snap["players"] and st["cur"] == snap["cur"]
