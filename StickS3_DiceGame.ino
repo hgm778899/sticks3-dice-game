@@ -1,6 +1,6 @@
 /*
  * ─────────────────────────────────────────────────────────────
- *  StickS3 骰子喝酒 · v3.1
+ *  StickS3 骰子喝酒 · v3.2
  * ─────────────────────────────────────────────────────────────
  *
  *  硬件 : M5Stack StickS3 (K150)
@@ -15,7 +15,7 @@
  *    · A+B 组合键 跳过当前玩家
  *    · B键短按  切换模式 / B键长按 设置（人数、音量、音效、播报）
  *
- *  v3.1 新增 :
+ *  v3.2 新增 :
  *    · 语音播报：预录中文片段拼接（玩家/口数/酒种/特殊结果），离线即时
  *    · 设置页增加「播报」开关，音量统一控制，掉电保存
  *
@@ -37,6 +37,8 @@
 /* ───────────── 常量 ───────────── */
 static const int SCR_W = 240;
 static const int SCR_H = 135;
+static const int PW = 135;
+static const int PH = 240;
 static const int DIE_SIZE = 54;
 static const int DIE_Y = 67;
 
@@ -730,12 +732,11 @@ static void drawAll() {
 }
 
 static void drawSettings() {
-  M5.Lcd.setRotation(1);
-  M5.Lcd.fillScreen(C_BG);
-  M5.Lcd.fillGradientRect(0, 0, SCR_W, 18, 0x2945, 0x0000,
-                          lgfx::v1::fill_style_t::vertical_linear);
-  cnDraw(6, 1, "设置", C_TEXT, false);
-  drawBattery();
+  M5.Lcd.setRotation(0);
+  M5.Lcd.fillScreen(0x0A0A0E);
+  M5.Lcd.fillRect(0, 0, PW, 34, 0x111118);
+  M5.Lcd.fillRect(0, 34, PW, 2, 0xFD20);
+  cnDraw(10, 5, "设置", C_TEXT, true);
 
   const char* labels[4] = { "玩家人数", "音量", "音效", "播报" };
   char vals[4][12];
@@ -744,12 +745,18 @@ static void drawSettings() {
   snprintf(vals[2], sizeof(vals[2]), "%s", soundOn ? "开" : "关");
   snprintf(vals[3], sizeof(vals[3]), "%s", voiceOn ? "开" : "关");
   for (int i = 0; i < 4; ++i) {
-    int y = 28 + i * 23;
-    if (i == settingsItem) M5.Lcd.fillRoundRect(8, y - 3, 224, 21, 5, C_SEL);
-    cnDraw(20, y, labels[i], i == settingsItem ? C_CYAN : C_TEXT, false);
-    cnDrawRight(212, y, vals[i], i == settingsItem ? C_CYAN : C_DIM, false);
+    int y = 42 + i * 44;
+    bool sel = (i == settingsItem);
+    if (sel) {
+      M5.Lcd.fillRect(0, y, PW, 40, 0xFD20);
+    } else {
+      M5.Lcd.fillRect(0, y, PW, 40, 0x0F0F14);
+      M5.Lcd.drawFastHLine(0, y + 40, PW, 0x1A1A22);
+    }
+    cnDraw(14, y + 12, labels[i], sel ? 0x000000 : C_TEXT, false);
+    cnDrawRight(120, y + 12, vals[i], sel ? 0x000000 : C_DIM, false);
   }
-  cnDrawCenter(116, "A调整 B换项 长按B返回", C_DIM, false);
+  cnDrawCenterAt(PW / 2, 222, "A调 B换 长按返回", 0x77778A, false);
 }
 
 static void drawTestPage() {
@@ -765,7 +772,7 @@ static void drawTestPage() {
   M5.Lcd.drawRect(0, 0, SCR_W, SCR_H, C_GOLD);
 }
 
-/* ═════════════ 主菜单（扁平化） ═════════════ */
+/* ═════════════ 主菜单（竖屏扁平化） ═════════════ */
 static void drawMenuIcon(int i, int x, int y, uint16_t c) {
   if (i == 0) {              // 骰子
     M5.Lcd.drawRect(x, y, 15, 15, c);
@@ -790,31 +797,30 @@ static void drawMenuIcon(int i, int x, int y, uint16_t c) {
 }
 
 static void drawMenu() {
-  M5.Lcd.setRotation(1);
+  M5.Lcd.setRotation(0);
   M5.Lcd.fillScreen(0x0A0A0E);
 
-  // 扁平顶栏
-  M5.Lcd.fillRect(0, 0, SCR_W, 22, 0x111118);
-  M5.Lcd.fillRect(0, 22, SCR_W, 2, 0xFD20);
-  cnDraw(8, 2, "应用", C_TEXT, false);
-  cnDrawRight(232, 2, "B换项 A进入", 0x9A9AA6, false);
+  M5.Lcd.fillRect(0, 0, PW, 34, 0x111118);
+  M5.Lcd.fillRect(0, 34, PW, 2, 0xFD20);
+  cnDraw(10, 5, "聚会盒子", C_TEXT, true);
 
   static const char* names[4] = { "骰子喝酒", "工具包", "飞机大战", "设置" };
   for (int i = 0; i < 4; ++i) {
-    int x = 6 + (i % 2) * 118;
-    int y = 28 + (i / 2) * 54;
+    int y = 40 + i * 46;
     bool sel = (i == menuSel);
     if (sel) {
-      M5.Lcd.fillRect(x, y, 110, 48, 0xFD20);
+      M5.Lcd.fillRect(0, y, PW, 44, 0xFD20);
     } else {
-      M5.Lcd.fillRect(x, y, 110, 48, 0x14141A);
-      M5.Lcd.drawRect(x, y, 110, 48, 0x26262E);
+      M5.Lcd.fillRect(0, y, PW, 44, 0x0F0F14);
+      M5.Lcd.drawFastHLine(0, y + 44, PW, 0x1A1A22);
     }
     uint16_t ic = sel ? 0x000000 : 0xFD20;
     uint16_t tc = sel ? 0x000000 : C_TEXT;
-    drawMenuIcon(i, x + 9, y + 10, ic);
-    cnDraw(x + 32, y + 16, names[i], tc, false);
+    drawMenuIcon(i, 12, y + 14, ic);
+    cnDraw(40, y + 13, names[i], tc, false);
+    if (sel) cnDrawRight(120, y + 13, ">", 0x000000, false);
   }
+  cnDrawCenterAt(PW / 2, 224, "B换项 A进入", 0x77778A, false);
 }
 
 /* ═════════════ 工具包 ═════════════ */
@@ -941,8 +947,6 @@ static void toolEnter() {
 }
 
 /* ═════════════ 飞机大战 v3（竖屏体感 · 暂停/BOSS） ═════════════ */
-static const int PW = 135;
-static const int PH = 240;
 static const int PLAY_Y = 206;
 
 struct PBullet { float x, y; bool on; };
@@ -1040,26 +1044,45 @@ static void planeCalibrate() {
   tiltDir = (d < 0 && fabsf(d) >= 0.04f) ? -1.0f : 1.0f;
 }
 
-// 战机造型（后掠翼 + 尾焰 + 座舱）
+// 战机位图（25x28, bit0=最左）
+static const uint32_t PLANE_BMP[28] = {
+  0x0001000, 0x0003800, 0x0003800, 0x0003800, 0x0007C00, 0x0007C00,
+  0x0007C00, 0x0007C00, 0x000FE00, 0x000FE00, 0x001FF00, 0x001FF00,
+  0x1FFFFFF, 0x1FFFFFF, 0x1FFFFFF, 0x0FFFFFE, 0x07FFFFC, 0x000FE00,
+  0x000FE00, 0x000FE00, 0x000FE00, 0x001FF00, 0x00FFFE0, 0x00FFFE0,
+  0x01FFFF0, 0x000FE00, 0x000C600, 0x000C600
+};
+static const int PLANE_W = 25;
+static const int PLANE_H = 28;
+static const int PLANE_CY = 198;
+
 static void drawPlaneSprite(uint32_t now) {
-  int x = (int)planeX;
-  int y = PLAY_Y;
+  int x0 = (int)planeX - 12;
+  int y0 = PLAY_Y - 22;
   bool inv = (now < invUntil);
   uint16_t body = (inv && ((now / 100) & 1)) ? 0x7BEF : C_CYAN;
 
-  int flame = 6 + (int)((now / 50) % 6);
-  M5.Lcd.fillTriangle(x - 3, y + 8, x + 3, y + 8, x, y + 8 + flame, 0xFC60);
-
-  M5.Lcd.fillTriangle(x - 1, y - 4, x - 13, y + 8, x - 1, y + 8, body);
-  M5.Lcd.fillTriangle(x + 1, y - 4, x + 13, y + 8, x + 1, y + 8, body);
-  M5.Lcd.fillTriangle(x - 1, y + 2, x - 8, y + 11, x - 1, y + 11, body);
-  M5.Lcd.fillTriangle(x + 1, y + 2, x + 8, y + 11, x + 1, y + 11, body);
-  M5.Lcd.fillRect(x - 3, y - 12, 6, 21, body);
-  M5.Lcd.fillTriangle(x - 3, y - 12, x + 3, y - 12, x, y - 17, body);
-  M5.Lcd.fillCircle(x, y - 6, 2, 0x07FF);
-
+  M5.Lcd.startWrite();
+  for (int row = 0; row < PLANE_H; ++row) {
+    uint32_t m = PLANE_BMP[row];
+    int col = 0;
+    while (col < PLANE_W) {
+      if (m & (1u << col)) {
+        int s = col;
+        while (col < PLANE_W && (m & (1u << col))) ++col;
+        M5.Lcd.fillRect(x0 + s, y0 + row, col - s, 1, body);
+      } else {
+        ++col;
+      }
+    }
+  }
+  M5.Lcd.fillRect(x0 + 11, y0 + 6, 3, 4, 0x07FF);   // 座舱
+  int fl = 4 + (int)((now / 40) % 6);
+  M5.Lcd.fillTriangle(x0 + 9, y0 + 27, x0 + 11, y0 + 27, x0 + 10, y0 + 27 + fl, 0xFC60);
+  M5.Lcd.fillTriangle(x0 + 14, y0 + 27, x0 + 16, y0 + 27, x0 + 15, y0 + 27 + fl, 0xFC60);
+  M5.Lcd.endWrite();
   if (now < shieldUntil)
-    M5.Lcd.drawCircle(x, y - 2, 16, C_GREEN);
+    M5.Lcd.drawCircle((int)planeX, PLANE_CY, 18, C_GREEN);
 }
 
 static void drawPlaneFrame(uint32_t now) {
@@ -1280,7 +1303,7 @@ static bool playPlaneRound() {
       for (auto& bl : pbul) if (!bl.on) {
         bl.on = true;
         bl.x = planeX;
-        bl.y = PLAY_Y - 19;
+        bl.y = PLAY_Y - 26;
         if (power) break;
       }
       if (power) {
@@ -1289,7 +1312,7 @@ static bool playPlaneRound() {
         for (auto& bl : pbul) if (!bl.on) {
           bl.on = true;
           bl.x = planeX + offs[n2++];
-          bl.y = PLAY_Y - 15;
+          bl.y = PLAY_Y - 22;
           if (n2 >= 2) break;
         }
       }
@@ -1380,7 +1403,7 @@ static bool playPlaneRound() {
         }
       }
 
-      if (now > invUntil && fabsf(planeX - e.x) < 8 && fabsf((float)PLAY_Y - e.y) < 10) {
+      if (now > invUntil && fabsf(planeX - e.x) < 8 && fabsf((float)PLANE_CY - e.y) < 12) {
         e.on = false;
         if (now < shieldUntil) {
           shieldUntil = 0;
@@ -1424,7 +1447,7 @@ static bool playPlaneRound() {
       eb.y += 2.8f;
       eb.x += eb.vx;
       if (eb.y > PH + 6 || eb.x < 0 || eb.x > PW) { eb.on = false; continue; }
-      if (now > invUntil && fabsf(planeX - eb.x) < 7 && fabsf((float)PLAY_Y - eb.y) < 10) {
+      if (now > invUntil && fabsf(planeX - eb.x) < 7 && fabsf((float)PLANE_CY - eb.y) < 12) {
         eb.on = false;
         if (now < shieldUntil) {
           shieldUntil = 0;
@@ -1442,7 +1465,7 @@ static bool playPlaneRound() {
     for (auto& p : pickups) if (p.on) {
       p.y += 1.2f;
       if (p.y > PH + 8) { p.on = false; continue; }
-      if (fabsf(planeX - p.x) < 14 && fabsf((float)PLAY_Y + 2 - p.y) < 12) {
+      if (fabsf(planeX - p.x) < 14 && fabsf((float)PLANE_CY - p.y) < 16) {
         p.on = false;
         if (p.kind == 0) powerUntil = now + 8000;
         else if (p.kind == 1) shieldUntil = now + 5000;
@@ -2093,19 +2116,54 @@ static void handleSerial() {
   }
 }
 
-static void splash() {
-  M5.Lcd.fillScreen(C_BG);
-  cnDrawCenter(12, "骰子喝酒", C_GOLD, true);
-  drawDie(96, 66, 36, random(1, 7), C_DIEB);
-  drawDie(144, 66, 36, random(1, 7), C_DIEB);
-  cnDrawCenter(96, "摇一摇开桌", C_DIM, false);
-  cnDrawCenter(114, "长按B菜单", 0x632C, false);
-  delay(300);
-  if (soundOn) {
-    M5.Speaker.tone(659, 70); delay(90);
-    M5.Speaker.tone(988, 120);
+static void bootAnimation() {
+  M5.Lcd.setRotation(0);
+  M5.Lcd.fillScreen(0x0A0A0E);
+  for (int i = 0; i < 46; ++i)
+    M5.Lcd.drawPixel(random(PW), random(PH), (i & 1) ? 0x23232E : 0x16161E);
+
+  // 骰子落入（ease-out）
+  uint32_t t0 = millis();
+  int landY = 84;
+  while (true) {
+    uint32_t t = millis() - t0;
+    if (t >= 650) break;
+    float p = t / 650.0f;
+    float e = 1.0f - powf(1.0f - p, 3.0f);
+    int y = -28 + (int)((landY + 28) * e);
+    M5.Lcd.fillRect(0, 24, PW, 120, 0x0A0A0E);
+    drawDie(PW / 2, y, 44, 5, C_DIEB);
+    delay(14);
   }
-  delay(450);
+  M5.Lcd.fillRect(0, 24, PW, 120, 0x0A0A0E);
+  drawDie(PW / 2, landY, 44, 5, C_DIEB);
+  if (soundOn) { M5.Speaker.tone(480, 50); delay(60); M5.Speaker.tone(760, 80); }
+
+  // 涟漪
+  for (int r = 28; r <= 62; r += 7) {
+    M5.Lcd.drawCircle(PW / 2, landY, r, 0x5A4526);
+    delay(22);
+  }
+
+  // 标题打字机
+  const char* title = "聚会盒子";
+  M5.Lcd.fillRect(0, 118, PW, 70, 0x0A0A0E);
+  int x = (PW - cnTextWidth(title, true)) / 2;
+  const uint8_t* tp = (const uint8_t*)title;
+  while (*tp) {
+    uint32_t cp;
+    int n = utf8Decode(tp, &cp);
+    M5.Lcd.startWrite();
+    x += drawGlyph(x, 126, cp, C_GOLD, true);
+    M5.Lcd.endWrite();
+    if (soundOn) M5.Speaker.tone(1300, 12);
+    delay(90);
+    tp += n;
+  }
+  if (soundOn) { M5.Speaker.tone(988, 70); delay(90); M5.Speaker.tone(1319, 120); }
+  delay(120);
+  cnDrawCenterAt(PW / 2, 160, "STICKS3 PARTY", 0x8A8A96, false);
+  delay(600);
 }
 
 void setup() {
@@ -2128,7 +2186,7 @@ void setup() {
   loadState();
   applyVolume();
 
-  Serial.printf("[dice] boot ok v3.1 board=%d players=%d cur=%d vol=%d snd=%d vc=%d\n",
+  Serial.printf("[dice] boot ok v3.2 board=%d players=%d cur=%d vol=%d snd=%d vc=%d\n",
                 (int)M5.getBoard(), playerCount, curPlayer, volumePct,
                 soundOn ? 1 : 0, voiceOn ? 1 : 0);
 
@@ -2142,7 +2200,7 @@ void setup() {
 
   battery = M5.Power.getBatteryLevel();
 
-  splash();
+  bootAnimation();
   app = APP_MENU;
   menuSel = 0;
   drawMenu();
@@ -2160,7 +2218,7 @@ void loop() {
   }
 
   static uint32_t lastBatt = 0;
-  if (!rolling && !settingsOpen && app != APP_PLANE && millis() - lastBatt > 15000) {
+  if (!rolling && !settingsOpen && (app == APP_DICE || app == APP_TOOLS) && millis() - lastBatt > 15000) {
     lastBatt = millis();
     int b = M5.Power.getBatteryLevel();
     if (b >= 0 && b != battery) {
