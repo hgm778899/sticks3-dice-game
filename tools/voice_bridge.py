@@ -113,6 +113,11 @@ def listen(args):
         text = transcribe(path, args.model)
         if text:
             print("📝 %s" % text)
+            try:
+                ser.write(("[text] %s\n" % text).encode("utf-8"))
+                ser.flush()
+            except Exception:
+                pass
             if args.run:
                 run_opencode(text)
         else:
