@@ -43,9 +43,8 @@
 #include "soc/rtc_cntl_reg.h"
 #include "esp32-hal-tinyusb.h"
 #include "pxfont.h"
-#include "cnpx.h"
 
-// v4.2：串口也走 TinyUSB 复合设备（CDC + UAC 麦克风 + HID 键盘）
+// v4.2：USB CDC（TinyUSB），串口控制台 
 // 因此编译需 USBMode=default + CDCOnBoot=disabled（否则核心会提前启动 TinyUSB）
 USBCDC cdcSerial(0);
 #undef Serial
