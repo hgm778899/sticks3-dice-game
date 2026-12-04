@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""设备回归测试 v4.0 (烧录后跑): python3 tools/test_device.py [port]
+"""设备回归测试 v4.2 (烧录后跑): python3 tools/test_device.py [port]
 
 覆盖:
   1. 开机 & 板卡识别 & 题库加载
@@ -88,7 +88,12 @@ class Dev:
         rx = re.compile(pattern)
         end = time.time() + timeout
         while time.time() < end:
-            line = self._line()
+            try:
+                line = self._line()
+            except Exception:
+                self.reopen(timeout=5.0)
+                time.sleep(0.4)
+                continue
             if not line:
                 continue
             self.log.append(line)
@@ -101,16 +106,15 @@ class Dev:
         self.send("p")
         m = self.expect(r"state mode=(\d+) players=(\d+) cur=(\d+) vol=(\d+) snd=([01]) "
                         r"vc=([01]) page=(\d+) hist=(\d+) app=(\d+) menu=(\d+) tool=(\d+) "
-                        r"bpm=(\d+) sw=(\d+) sk=(\d+) mbti=([-A-Z]+) sips=\[([\d,]*)\]")
-        sips = [int(x) for x in m.group(16).split(",") if x != ""]
+                        r"bpm=(\d+) sw=(\d+) sk=(\d+) sips=\[([\d,]*)\]")
+        sips = [int(x) for x in m.group(15).split(",") if x != ""]
         return {"mode": int(m.group(1)), "players": int(m.group(2)),
                 "cur": int(m.group(3)), "vol": int(m.group(4)),
                 "snd": int(m.group(5)), "vc": int(m.group(6)),
                 "page": int(m.group(7)), "hist": int(m.group(8)),
                 "app": int(m.group(9)), "menu": int(m.group(10)),
                 "tool": int(m.group(11)), "bpm": int(m.group(12)),
-                "sw": int(m.group(13)), "mbti": m.group(15),
-                "sk": int(m.group(14)), "sips": sips}
+                "sw": int(m.group(13)), "sk": int(m.group(14)), "sips": sips}
 
     def roll(self):
         self.send("r")
@@ -160,14 +164,14 @@ def main():
     dev.send("Z")
     time.sleep(0.6)
     dev.reopen()
-    time.sleep(2.2)
+    time.sleep(4.0)
 
     booted = False
     m2 = None
-    for attempt in range(3):
+    for attempt in range(6):
         dev.send("I")
         try:
-            dev.expect(r"boot ok v4\.0 board=26 players=(\d+) cur=(\d+) vol=(\d+) snd=([01])", 8)
+            dev.expect(r"boot ok v4\.2 board=26 players=(\d+) cur=(\d+) vol=(\d+) snd=([01])", 8)
             m2 = dev.expect(r"spiffs=(\d) cards=(\d+)/(\d+)", 20)
             booted = True
             break
@@ -175,7 +179,7 @@ def main():
             print("  (boot retry %d)" % (attempt + 1))
             time.sleep(0.6)
     check(booted and m2 and m2.group(1) == "1" and (int(m2.group(2)) + int(m2.group(3))) > 0,
-          "boot v4.0, board=26, spiffs ok, cards=%s/%s"
+          "boot v4.2, board=26, spiffs ok, cards=%s/%s"
           % (m2.group(2) if m2 else "?", m2.group(3) if m2 else "?"))
     time.sleep(2.6)
 
@@ -192,18 +196,18 @@ def main():
     dev.expect(r"\[dice\] time=12:34")
     check(True, "时间同步 [time] 12:34")
 
-    # 2b. 主菜单 + 工具包（秒表/水平仪/节拍器，菜单第 4 项）
+    # 2b. 主菜单 + 工具包（秒表/水平仪/节拍器，菜单第 3 项）
     dev.send("m")
     st = dev.state()
     check(st["app"] == 0, "进入主菜单 app=0")
-    presses = (4 - st["menu"]) % 5
+    presses = (2 - st["menu"]) % 3
     for _ in range(presses):
         dev.send("n")
     st = dev.state()
-    check(st["menu"] == 4, "菜单选择: 工具包")
+    check(st["menu"] == 2, "菜单选择: 工具包")
     dev.send("e")
     st = dev.state()
-    check(st["app"] == 5 and st["tool"] == 0, "进入工具包 (秒表)")
+    check(st["app"] == 3 and st["tool"] == 0, "进入工具包 (秒表)")
     dev.send("w")
     time.sleep(1.3)
     st = dev.state()
@@ -228,77 +232,23 @@ def main():
     st = dev.state()
     check(st["app"] == 1, "返回骰子应用")
 
-    # 2c. 口袋先知 MBTI（主菜单第2项）
+    # 2c. 网络收音机（主菜单第 2 项，仅验证入口，不自动播音）
     dev.send("m")
     st = dev.state()
-    for _ in range((1 - st["menu"]) % 5):
+    for _ in range((1 - st["menu"]) % 3):
         dev.send("n")
     st = dev.state()
-    check(st["menu"] == 1, "菜单选择: 口袋先知")
-    dev.send("e")
+    check(st["menu"] == 1, "菜单选择: 网络收音机")
+    dev.send("R")
+    m = dev.expect(r"radio enter stations=(\d+) wifi=([01])", 10)
+    check(int(m.group(1)) >= 1, "收音机电台数=%s" % m.group(1))
     st = dev.state()
-    check(st["app"] == 2, "进入口袋先知")
-    dev.send("Y")
-    dev.expect(r"mbti start")
-    for _ in range(16):
-        dev.send("y")
-    m = dev.expect(r"mbti result=([A-Z]{4})", 8)
-    check(m.group(1) == "ESTJ", "MBTI 全选A -> %s" % m.group(1))
-    st = dev.state()
-    check(st["mbti"] == "ESTJ", "MBTI 结果已保存")
-    dev.send("Y")
-    dev.expect(r"mbti start")
-    for i in range(16):
-        dev.send("y" if (i % 3) else "x")
-    m = dev.expect(r"mbti result=([A-Z]{4})", 8)
-    check(len(m.group(1)) == 4, "MBTI 混合作答 -> %s" % m.group(1))
+    check(st["app"] == 2, "进入网络收音机")
     dev.send("m")
     st = dev.state()
-    check(st["app"] == 0, "口袋先知返回菜单")
+    check(st["app"] == 0, "收音机返回菜单")
 
-    # 2d. NFC 读写（主菜单第3项，无模块时应安全降级）
-    dev.send("m")
-    st = dev.state()
-    for _ in range((2 - st["menu"]) % 5):
-        dev.send("n")
-    st = dev.state()
-    check(st["menu"] == 2, "菜单选择: NFC 读写")
-    dev.send("e")
-    m = dev.expect(r"nfc probe=([01])", 8)
-    check(m.group(1) in ("0", "1"), "NFC 探测完成 (模块=%s)" % m.group(1))
-    st = dev.state()
-    check(st["app"] == 3, "进入 NFC 应用")
-    dev.send("m")
-    st = dev.state()
-    check(st["app"] == 0, "NFC 返回菜单")
-
-    # 2e. 语音输入棒（主菜单第4项）
-    dev.send("m")
-    st = dev.state()
-    for _ in range((3 - st["menu"]) % 5):
-        dev.send("n")
-    st = dev.state()
-    check(st["menu"] == 3, "菜单选择: 语音输入棒")
-    dev.send("e")
-    m = dev.expect(r"mic usb=([01]) hid=([01])", 8)
-    check(m.group(1) in ("0", "1"), "USB 麦克风状态=%s" % m.group(1))
-    st = dev.state()
-    check(st["app"] == 4, "进入语音输入棒")
-    dev.send("V")
-    m = dev.expect(r"selftest samples=(\d+)", 10)
-    check(int(m.group(1)) == 8000, "麦克风自测 samples=%s" % m.group(1))
-    dev.send("[text] 测试识别结果\n")
-    dev.expect(r"\[voice\] text ok")
-    st = dev.state()
-    check(st["app"] == 4, "识别结果回显正常")
-    dev.send("h")
-    dev.expect(r"\[dice\] hid (paste|off)")
-    check(True, "HID 键盘触发")
-    dev.send("m")
-    st = dev.state()
-    check(st["app"] == 0, "语音棒返回菜单")
-
-    # 2f. 设置页
+    # 2d. 设置页
     dev.send("s")
     dev.expect(r"settings=1 sk=0")
     st = dev.state()

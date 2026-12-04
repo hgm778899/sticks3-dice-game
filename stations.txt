@@ -1,0 +1,12 @@
+# 电台列表：每行「名称|URL」，支持 http/https（MP3 / AAC）
+# 设备端默认会写入下面 5 个；改完用 python3 tools/upload_stations.py 上传
+
+Groove Salad|http://ice1.somafm.com/groovesalad-128-mp3
+Drone Zone|http://ice1.somafm.com/dronezone-128-mp3
+Lush|http://ice1.somafm.com/lush-128-mp3
+Deep Space One|http://ice1.somafm.com/deepspaceone-128-mp3
+Indie Pop Rocks|http://ice1.somafm.com/indiepop-128-mp3
+
+# 中文台示例（把 URL 换成你确认能播的直链）：
+# 中国之声|http://example.com/cnr1.mp3
+# 上海动感101|http://example.com/101.mp3

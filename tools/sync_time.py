@@ -18,7 +18,7 @@ if not port:
 
 ser = serial.Serial(port, 115200, timeout=0.2)
 time.sleep(0.3)
-now = time.strftime("%H:%M")
+now = time.strftime("%Y-%m-%d %H:%M:%S")
 ser.write(("[time] %s\n" % now).encode())
 ser.flush()
 time.sleep(0.4)

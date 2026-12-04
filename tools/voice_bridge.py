@@ -96,7 +96,7 @@ def listen(args):
         if now - last_time > 30.0:         # 每 30 秒同步菜单时钟
             last_time = now
             try:
-                ser.write(("[time] %s\n" % time.strftime("%H:%M")).encode())
+                ser.write(("[time] %s\n" % time.strftime("%Y-%m-%d %H:%M:%S")).encode())
                 ser.flush()
             except Exception:
                 pass

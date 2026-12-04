@@ -1,6 +1,6 @@
 /*
  * ─────────────────────────────────────────────────────────────
- *  StickS3 骰子喝酒 · v4.0
+ *  StickS3 骰子喝酒 · v4.2
  * ─────────────────────────────────────────────────────────────
  *
  *  硬件 : M5Stack StickS3 (K150)
@@ -9,16 +9,14 @@
  *
  *  应用 :
  *    · 骰子喝酒  摇一摇或按A掷两颗骰，按规则喝酒，轮流坐庄
- *    · 口袋先知  16 题 MBTI 性格测试，出 4 字类型 + 中文解读
- *    · NFC 读写  Grove NFC(WS1850S/MFRC522@0x28) 读 UID / 读写 NDEF 文本
  *    · 语音输入棒 USB 麦克风 + HID 键盘（录音经主机转写，B 键 Cmd+V 粘贴）
  *    · 工具包    秒表 / 水平仪 / 节拍器
  *    · A+B 组合键 跳过当前玩家（骰子）
  *    · B 短按 切换 / B 长按 设置或返回
  *
- *  v4.0 变更 :
+ *  v4.2 变更 :
  *    · 移除飞机大战、旧语音输入
- *    · 新增 MBTI / NFC / USB 语音棒；USB 复合设备 UAC 麦克风 + HID 键盘
+ *    · USB 语音棒改为 m5mic 风格 UI（USB 麦克风 + HID 键盘）
  *    · 主菜单 5 项，保留时间与电池显示
  *
  *  v2.2 新增 :
@@ -38,9 +36,16 @@
 #include "USB.h"
 #include "USBAudioCard.h"
 #include "USBHIDKeyboard.h"
+#include <WiFi.h>
+#include "Audio.h"
+#include <WebServer.h>
+#include <DNSServer.h>
 #include "soc/rtc_cntl_reg.h"
+#include "esp32-hal-tinyusb.h"
+#include "pxfont.h"
+#include "cnpx.h"
 
-// v4.0：串口也走 TinyUSB 复合设备（CDC + UAC 麦克风 + HID 键盘）
+// v4.2：串口也走 TinyUSB 复合设备（CDC + UAC 麦克风 + HID 键盘）
 // 因此编译需 USBMode=default + CDCOnBoot=disabled（否则核心会提前启动 TinyUSB）
 USBCDC cdcSerial(0);
 #undef Serial
@@ -58,7 +63,7 @@ enum Mode : uint8_t { M_ROLL = 0, M_DUEL, M_CARD, M_BOARD, M_COUNT };
 static const char* MODE_NAME[M_COUNT] = { "摇骰喝酒", "比大小", "大冒险", "记分板" };
 
 // 应用（主菜单）: 骰子 / 工具 / 飞机 / 语音输入
-enum App : uint8_t { APP_MENU = 0, APP_DICE, APP_MBTI, APP_NFC, APP_MIC, APP_TOOLS, APP_COUNT };
+enum App : uint8_t { APP_MENU = 0, APP_DICE, APP_RADIO, APP_TOOLS, APP_COUNT };
 static const char* APP_ENTRY[4] = { "骰子喝酒", "工具包", "飞机大战", "语音输入" };
 
 // 工具包子工具
@@ -118,6 +123,14 @@ static const char* CARDS_TRUTH[] = {
   "你最后悔的一次决定是什么？",
   "说出你微信置顶的第一个人是谁",
   "你觉得自己最大的缺点是什么？",
+  "你手机里有没有不能给对象看的照片？",
+  "你撒过最大的谎是什么？",
+  "在场的人里你最想跟谁做朋友？",
+  "你偷偷喜欢过朋友的另一半吗？",
+  "你做过最丢脸的事是什么？",
+  "如果能删掉一段记忆，你会删哪段？",
+  "你觉得在场谁最假？小声告诉我",
+  "你最近一次心动是什么时候？",
 };
 static const char* CARDS_DARE[] = {
   "学三声猫叫，直到大家满意",
@@ -132,6 +145,14 @@ static const char* CARDS_DARE[] = {
   "夸右边的人三句话，不能重复",
   "单脚站立三十秒，倒了喝一口",
   "用方言说一句我最帅",
+  "对着镜头比一个爱心，保持五秒",
+  "用播音腔念一段菜单",
+  "和左边的人对视十秒不许笑",
+  "表演一个你最擅长的才艺",
+  "说出在场每个人的一个优点",
+  "学一种动物走路绕场一圈",
+  "给微信第一个联系人发一句夸夸",
+  "用方言唱一句生日快乐歌",
 };
 static const uint8_t N_DEF_TRUTH = sizeof(CARDS_TRUTH) / sizeof(CARDS_TRUTH[0]);
 static const uint8_t N_DEF_DARE = sizeof(CARDS_DARE) / sizeof(CARDS_DARE[0]);
@@ -177,7 +198,7 @@ uint8_t boardPage = 0;
 uint8_t volumePct = 40;                 // 0-100，步进 20，默认 40
 bool soundOn = true;
 bool voiceOn = true;
-static char mbtiCode[5] = "----";
+static bool usbMicOn = false;
 
 // 语音播报（片段拼接）
 static uint8_t* vbuf = nullptr;
@@ -217,6 +238,48 @@ static uint32_t clockBaseMs = 0;
 static int32_t clockBaseMin = 0;
 static bool clockSyncedByHost = false;
 
+static bool clockRtcOk = false;
+
+static bool clockSetRtc(int y, int mo, int d, int hh, int mm, int ss) {
+  if (!M5.Rtc.isEnabled()) return false;
+  m5::rtc_datetime_t dt;
+  memset(&dt, 0, sizeof(dt));
+  dt.date.year = (int16_t)y;
+  dt.date.month = (int8_t)mo;
+  dt.date.date = (int8_t)d;
+  dt.date.weekDay = -1;
+  dt.time.hours = (int8_t)hh;
+  dt.time.minutes = (int8_t)mm;
+  dt.time.seconds = (int8_t)ss;
+  return M5.Rtc.setDateTime(dt);
+}
+
+// 开机取时间顺序：RTC → NVS 上次同步 → 编译时间
+static void clockInit() {
+  clockRtcOk = false;
+  M5.Rtc.begin(&M5.In_I2C, M5.getBoard());
+  if (M5.Rtc.isEnabled()) {
+    m5::rtc_datetime_t dt;
+    if (M5.Rtc.getDateTime(&dt) && dt.date.year >= 2024
+        && dt.time.hours >= 0 && dt.time.hours < 24) {
+      clockRtcOk = true;
+      clockBaseMin = dt.time.hours * 60 + dt.time.minutes;
+      clockBaseMs = millis();
+      return;
+    }
+  }
+  uint16_t saved = prefs.getUShort("clk", 0xFFFF);
+  if (saved != 0xFFFF && saved < 24 * 60) {
+    clockBaseMin = saved;
+    clockBaseMs = millis();
+    return;
+  }
+  const char* bt = __TIME__;
+  clockBaseMin = ((bt[0] - '0') * 10 + (bt[1] - '0')) * 60
+               + ((bt[3] - '0') * 10 + (bt[4] - '0'));
+  clockBaseMs = millis();
+}
+
 static void clockGet(uint8_t& h, uint8_t& m) {
   int32_t mins = clockBaseMin + (int32_t)((millis() - clockBaseMs) / 60000UL);
   mins %= (24 * 60);
@@ -253,7 +316,6 @@ static void saveState() {
   prefs.putUChar("snd", soundOn ? 1 : 0);
   prefs.putUChar("vc", voiceOn ? 1 : 0);
   prefs.putUShort("bpm", bpm);
-  prefs.putString("mbti", mbtiCode);
   prefs.putUShort("lvx", (uint16_t)(int16_t)(lvBaseX * 1000));
   prefs.putUShort("lvy", (uint16_t)(int16_t)(lvBaseY * 1000));
   prefs.putBytes("sips", sips, sizeof(sips));
@@ -276,9 +338,6 @@ static void loadState() {
   voiceOn = prefs.getUChar("vc", 1) != 0;
   bpm = prefs.getUShort("bpm", 120);
   if (bpm < 40 || bpm > 240) bpm = 120;
-  String mt = prefs.getString("mbti", "----");
-  if (mt.length() == 4) { strncpy(mbtiCode, mt.c_str(), 4); mbtiCode[4] = 0; }
-  else strcpy(mbtiCode, "----");
   lvBaseX = (int16_t)prefs.getUShort("lvx", 0) / 1000.0f;
   lvBaseY = (int16_t)prefs.getUShort("lvy", 0) / 1000.0f;
   prefs.getBytes("hsip", histSips, sizeof(histSips));
@@ -887,50 +946,103 @@ static void drawTestPage() {
 }
 
 /* ═════════════ 主菜单（简约） ═════════════ */
+static void pxText(int x, int y, const char* s, uint16_t color, uint8_t scale) {
+  for (; *s; ++s) {
+    char ch = *s;
+    if (ch >= 'a' && ch <= 'z') ch -= 32;
+    if (ch < 32 || ch > 90) ch = ' ';
+    const uint8_t* g = PX5x7[(uint8_t)ch - 32];
+    for (int col = 0; col < 5; ++col)
+      for (int row = 0; row < 7; ++row)
+        if (g[col] & (1 << row))
+          drawGfx->fillRect(x + col * scale, y + row * scale, scale, scale, color);
+    x += 6 * scale;
+  }
+}
+
+static int pxWidth(const char* s, uint8_t scale) {
+  int n = strlen(s);
+  return n > 0 ? n * 6 * scale - scale : 0;
+}
+
+static void pxCenter(int y, const char* s, uint16_t color, uint8_t scale) {
+  pxText((PW - pxWidth(s, scale)) / 2, y, s, color, scale);
+}
+
 static void drawBatteryPortrait() {
-  M5.Lcd.drawRect(116, 5, 12, 7, 0x6A6F7A);
-  M5.Lcd.fillRect(128, 7, 2, 3, 0x6A6F7A);
+  // 电量百分比（点阵，小字）
   if (battery >= 0) {
-    int w = battery * 10 / 100;
+    char b[8];
+    snprintf(b, sizeof(b), "%d%%", battery);
+    int w = pxWidth(b, 1);
+    pxText(104 - w, 7, b, battery <= 20 ? 0xFF7070 : 0xC8D2E0, 1);
+  }
+
+  // 电池外壳
+  M5.Lcd.drawRoundRect(107, 5, 19, 10, 3, 0x8A96A8);
+  M5.Lcd.fillRect(126, 8, 2, 4, 0x8A96A8);
+  M5.Lcd.fillRect(109, 7, 15, 6, 0x101820);
+
+  if (battery >= 0) {
+    int w = battery * 15 / 100;
     if (w < 1) w = 1;
-    M5.Lcd.fillRect(117, 6, w, 5, battery <= 20 ? 0xFF5A5A : 0xBFD0E0);
-    char b[6];
-    snprintf(b, sizeof(b), "%d", battery);
-    cnDrawRight(112, 0, b, 0x6A6F7A, false);
+    if (w > 15) w = 15;
+    uint16_t c = (battery <= 20) ? 0xFF5A5A : (battery <= 50 ? 0xFDCB60 : 0x39E75F);
+    M5.Lcd.fillRect(109, 7, w, 6, c);
   }
 }
 
 // 菜单位置 → 应用
-static const uint8_t MENU_APPS[5] = { APP_DICE, APP_MBTI, APP_NFC, APP_MIC, APP_TOOLS };
-static const char* MENU_NAMES[5] = { "骰子喝酒", "口袋先知", "NFC 读写", "语音输入棒", "工具包" };
+static void radioEnter(bool autoPlay);
 
-static uint8_t menuPos(App a) {
-  for (int i = 0; i < 5; ++i) if (MENU_APPS[i] == a) return i;
+struct MenuApp {
+  const char* name;
+  uint8_t icon;
+  void (*enter)();
+};
+
+static void enterDiceApp()  { app = APP_DICE;  drawAll(); }
+static void enterRadioApp() { radioEnter(true); }
+static void enterToolsApp() { app = APP_TOOLS; toolEnter(); }
+
+static const MenuApp MENU_APPS[] = {
+  { "骰子喝酒", 0, enterDiceApp },
+  { "收音机",   1, enterRadioApp },
+  { "工具包",   2, enterToolsApp },
+};
+static const uint8_t MENU_N = sizeof(MENU_APPS) / sizeof(MENU_APPS[0]);
+
+static uint8_t menuIndexOf(App a) {
+  if (a == APP_RADIO) return 1;
+  if (a == APP_TOOLS) return 2;
   return 0;
 }
 
-static void drawMenuIconLine(int i, int x, int y, uint16_t c) {
-  if (i == 0) {              // 骰子线框
-    M5.Lcd.drawRoundRect(x, y, 18, 18, 4, c);
-    M5.Lcd.fillCircle(x + 6, y + 6, 2, c);
-    M5.Lcd.fillCircle(x + 12, y + 12, 2, c);
-  } else if (i == 1) {       // 先知（水晶球）
-    M5.Lcd.drawCircle(x + 9, y + 10, 8, c);
-    M5.Lcd.fillTriangle(x + 9, y + 4, x + 12, y + 10, x + 6, y + 10, c);
-    M5.Lcd.drawFastHLine(x + 2, y + 19, 14, c);
-  } else if (i == 2) {       // NFC 波纹
-    M5.Lcd.drawCircle(x + 4, y + 9, 3, c);
-    M5.Lcd.drawCircle(x + 4, y + 9, 8, 0x39E7);
-    M5.Lcd.drawCircle(x + 4, y + 9, 13, 0x2124);
-  } else if (i == 3) {       // 麦克风线框
-    M5.Lcd.drawRoundRect(x + 5, y, 7, 12, 3, c);
-    M5.Lcd.drawCircle(x + 8, y + 11, 6, c);
-    M5.Lcd.drawFastVLine(x + 8, y + 17, 3, c);
+static void drawMenuIconBig(int i, int x, int y, uint16_t c) {
+  if (i == 0) {              // 骰子
+    M5.Lcd.drawRoundRect(x, y, 28, 28, 7, c);
+    M5.Lcd.drawRoundRect(x + 1, y + 1, 26, 26, 6, c);
+    const int px[5] = { 6, 22, 14, 22, 6 };
+    const int py[5] = { 6, 22, 14, 6, 22 };
+    for (int k = 0; k < 5; ++k) M5.Lcd.fillCircle(x + px[k], y + py[k], 2, c);
+  } else if (i == 1) {       // 麦克风
+    M5.Lcd.drawRoundRect(x + 9, y, 10, 16, 4, c);
+    M5.Lcd.drawRoundRect(x + 10, y + 1, 8, 14, 3, c);
+    M5.Lcd.drawCircle(x + 14, y + 16, 11, c);
+    M5.Lcd.fillRect(x + 4, y + 16, 20, 12, 0);
+    M5.Lcd.drawFastVLine(x + 14, y + 25, 4, c);
+    M5.Lcd.drawFastHLine(x + 9, y + 29, 10, c);
+  } else if (i == 2) {       // 收音机（声波）
+    M5.Lcd.fillCircle(x + 6, y + 14, 3, c);
+    M5.Lcd.drawCircle(x + 6, y + 14, 9, c);
+    M5.Lcd.drawCircle(x + 6, y + 14, 13, c);
   } else {                   // 工具（滑杆）
-    M5.Lcd.drawFastHLine(x, y + 4, 18, c);
-    M5.Lcd.fillCircle(x + 6, y + 4, 2, c);
-    M5.Lcd.drawFastHLine(x, y + 13, 18, c);
-    M5.Lcd.fillCircle(x + 12, y + 13, 2, c);
+    M5.Lcd.drawFastHLine(x, y + 8, 28, c);
+    M5.Lcd.drawFastHLine(x, y + 9, 28, c);
+    M5.Lcd.fillCircle(x + 8, y + 8, 3, c);
+    M5.Lcd.drawFastHLine(x, y + 21, 28, c);
+    M5.Lcd.drawFastHLine(x, y + 22, 28, c);
+    M5.Lcd.fillCircle(x + 20, y + 21, 3, c);
   }
 }
 
@@ -938,34 +1050,62 @@ static void drawMenu() {
   M5.Lcd.setRotation(0);
   M5.Lcd.fillScreen(0x0000);
 
-  M5.Lcd.fillGradientRect(0, 0, PW, 34, 0x2945, 0x0000,
+  M5.Lcd.fillGradientRect(0, 0, PW, 22, 0x2945, 0x0000,
                           lgfx::v1::fill_style_t::vertical_linear);
-  M5.Lcd.drawFastHLine(0, 33, PW, 0xFD20);
+  M5.Lcd.drawFastHLine(0, 21, PW, 0xFD20);
   {
     uint8_t hh, mm;
     clockGet(hh, mm);
     char tb[8];
     snprintf(tb, sizeof(tb), "%02u:%02u", hh, mm);
-    cnDraw(10, 4, tb, clockSyncedByHost ? 0xFFFFFF : 0x9AA3B2, true);
+    pxText(8, 7, tb, 0xFFFFFF, 1);
   }
   drawBatteryPortrait();
 
-  for (int i = 0; i < 5; ++i) {
-    int y = 36 + i * 37;
-    bool sel = (i == menuSel);
-    M5.Lcd.fillRect(0, y, PW, 33, 0x0000);
-    if (sel) {
-      M5.Lcd.fillRect(6, y, PW - 12, 33, 0x18E3);
-      M5.Lcd.fillRect(6, y, 3, 33, 0xFD20);
+  if (MENU_N <= 3) {
+    for (int i = 0; i < MENU_N; ++i) {
+      int x = 4, y = 30 + i * 62, w = 127, h = 56;
+      bool sel = (i == menuSel);
+      if (sel) {
+        M5.Lcd.drawRoundRect(x, y, w, h, 12, 0xFD20);
+        M5.Lcd.drawRoundRect(x + 1, y + 1, w - 2, h - 2, 11, 0xFD20);
+        M5.Lcd.fillRoundRect(x + 5, y + 5, w - 10, 4, 2, 0xFD20);
+      } else {
+        M5.Lcd.drawRoundRect(x, y, w, h, 12, 0x18212D);
+      }
+      drawMenuIconBig(MENU_APPS[i].icon, x + 14, y + 14, sel ? 0xFD20 : 0x8A96A8);
+      cnDraw(x + 56, y + 20, MENU_APPS[i].name, sel ? 0xFFFFFF : 0xC2CCDA, false);
     }
-    uint16_t ic = sel ? 0xFD20 : 0x9CF3;
-    uint16_t tc = sel ? 0xFFFFFF : 0xC8C8C8;
-    drawMenuIconLine(i, 18, y + 8, ic);
-    cnDraw(46, y + 7, MENU_NAMES[i], tc, false);
-    if (sel) cnDrawRight(122, y + 7, ">", 0xFD20, false);
-    M5.Lcd.drawFastHLine(0, y + 34, PW, 0x2124);
+  } else {
+    uint8_t page = menuSel / 4;
+    for (int k = 0; k < 4; ++k) {
+      uint8_t idx = page * 4 + k;
+      int x = 4 + (k % 2) * 66;
+      int y = 30 + (k / 2) * 88;
+      int w = 61, h = 84;
+      if (idx >= MENU_N) continue;
+      bool sel = (idx == menuSel);
+      if (sel) {
+        M5.Lcd.drawRoundRect(x, y, w, h, 12, 0xFD20);
+        M5.Lcd.drawRoundRect(x + 1, y + 1, w - 2, h - 2, 11, 0xFD20);
+        M5.Lcd.fillRoundRect(x + 5, y + 5, w - 10, 4, 2, 0xFD20);
+      } else {
+        M5.Lcd.drawRoundRect(x, y, w, h, 12, 0x18212D);
+      }
+      drawMenuIconBig(MENU_APPS[idx].icon, x + 16, y + 12, sel ? 0xFD20 : 0x8A96A8);
+      int tw = cnTextWidth(MENU_APPS[idx].name, false);
+      cnDraw(x + (w - tw) / 2, y + 50, MENU_APPS[idx].name, sel ? 0xFFFFFF : 0xC2CCDA, false);
+    }
+    uint8_t pages = (MENU_N + 3) / 4;
+    int total = pages * 10 - 4;
+    int x0 = (PW - total) / 2;
+    for (int p = 0; p < pages; ++p)
+      M5.Lcd.fillCircle(x0 + p * 10 + 2, 202, 2, (p == page) ? 0xFD20 : 0x2A3442);
   }
-  cnDrawCenterAt(PW / 2, 221, "B换项  A进入", 0x8410, false);
+
+  M5.Lcd.drawFastHLine(0, 214, PW, 0x10161F);
+  cnDraw(8, 218, "A 进入", 0xC8D2E0, false);
+  cnDrawRight(126, 218, "B 换项", 0x6A7484, false);
 }
 
 /* ═════════════ 工具包 ═════════════ */
@@ -1091,601 +1231,560 @@ static void toolEnter() {
   drawTools();
 }
 
-/* ═════════════ 口袋先知 · MBTI 性格测试 ═════════════ */
-#define MBTI_N 16
+/* ═════════════ 网络收音机 ═════════════ */
 
-struct MbtiQ { uint8_t axis; const char* a; const char* b; };
-// axis 0=EI 1=SN 2=TF 3=JP ；A 选项记第一个极
-static const MbtiQ MBTI_Q[MBTI_N] = {
-  { 0, "再聊一会儿",       "赶紧回家充电" },
-  { 0, "主动开口打招呼",   "等对方先说话" },
-  { 0, "出门找人逛逛",     "一个人待着更舒服" },
-  { 0, "边说边理清思路",   "想清楚再开口" },
-  { 1, "亲眼看到的事实",   "直觉和可能性" },
-  { 1, "按步骤反复练",     "先弄懂原理" },
-  { 1, "务实、讲细节",     "爱幻想、跳跃" },
-  { 1, "具体发生了什么",   "整体给我的感觉" },
-  { 2, "先帮他分析问题",   "先安慰他的情绪" },
-  { 2, "逻辑上对不对",     "大家心里舒不舒服" },
-  { 2, "先看有没有道理",   "先觉得有点难过" },
-  { 2, "有能力的人",       "温暖的人" },
-  { 3, "提前排好计划",     "走到哪算哪" },
-  { 3, "没做完会不踏实",   "到时候再说" },
-  { 3, "整齐有序",         "乱但找得到" },
-  { 3, "有点被打乱",       "觉得挺有意思" },
-};
+#define ST_MAX 12
 
-struct MbtiT { const char* code; const char* name; const char* desc; };
-static const MbtiT MBTI_T[16] = {
-  { "INTJ", "建筑师", "独立想得远，爱拆解复杂问题。" },
-  { "INTP", "学者",   "好奇爱琢磨原理，讨厌被规矩绑。" },
-  { "ENTJ", "指挥官", "目标清楚行动快，喜欢掌控全局。" },
-  { "ENTP", "辩论家", "点子多，爱抬杠，最怕一成不变。" },
-  { "INFJ", "提倡者", "敏感有理想，愿为在意的人付出。" },
-  { "INFP", "调停者", "温和重感受，心里有个小世界。" },
-  { "ENFJ", "主人公", "会照顾人，擅长把气氛带起来。" },
-  { "ENFP", "竞选者", "热情想象足，容易被新鲜事点燃。" },
-  { "ISTJ", "物流师", "靠谱守规则，答应的事一定做到。" },
-  { "ISFJ", "守卫者", "细心体贴，先照顾别人的感受。" },
-  { "ESTJ", "总经理", "讲效率重秩序，喜欢把事落地。" },
-  { "ESFJ", "执政官", "热心重关系，是团队里的黏合剂。" },
-  { "ISTP", "鉴赏家", "冷静手巧，遇事不慌先动手。" },
-  { "ISFP", "探险家", "随性审美在线，喜欢活在当下。" },
-  { "ESTP", "企业家", "胆大反应快，想到就立刻去做。" },
-  { "ESFP", "表演者", "开朗爱热闹，天生的气氛担当。" },
-};
+struct Station { char name[24]; char url[128]; };
 
-static const char* MBTI_POLE[4][2] = { { "E", "I" }, { "S", "N" }, { "T", "F" }, { "J", "P" } };
+static Station stations[ST_MAX];
+static uint8_t stationCount = 0;
+static uint8_t stationIdx = 0;
+static Audio* radio = nullptr;
+static bool radioAudioOn = false;
+static bool radioWifiStarted = false;
+static uint32_t radioWifiAt = 0;
+static uint32_t radioDrawAt = 0;
+static uint8_t radioState = 0;   // 0 未配置 1 连WiFi 2 连接中 3 播放 4 暂停 5 失败
+static char radioErr[40] = "";
+static char radioTitle[80] = "";
+#define WIFI_MAX 5
+struct WifiCred { char ssid[33]; char pass[65]; };
+static WifiCred wifiList[WIFI_MAX];
+static uint8_t wifiCount = 0;
 
-static uint8_t mbtiIdx = 0;
-static uint8_t mbtiCnt[4] = { 0, 0, 0, 0 };
-static bool mbtiDone = false;
-static void mbtiReset() {
-  mbtiIdx = 0;
-  memset(mbtiCnt, 0, sizeof(mbtiCnt));
-  mbtiDone = false;
-  strcpy(mbtiCode, "----");
+static void wifiSaveAll() {
+  prefs.putUChar("wn", wifiCount);
+  for (int i = 0; i < wifiCount; ++i) {
+    char k[8];
+    snprintf(k, sizeof(k), "s%d", i);
+    prefs.putString(k, wifiList[i].ssid);
+    snprintf(k, sizeof(k), "p%d", i);
+    prefs.putString(k, wifiList[i].pass);
+  }
 }
 
-static void drawMbti() {
-  M5.Lcd.setRotation(0);
-  M5.Lcd.fillScreen(0x000000);
-  M5.Lcd.fillGradientRect(0, 0, PW, 26, 0x2945, 0x000000,
-                          lgfx::v1::fill_style_t::vertical_linear);
-  M5.Lcd.drawFastHLine(0, 25, PW, 0xFD20);
-  cnDraw(8, 3, "口袋先知", 0xFFFFFF, true);
-
-  char b[16];
-  if (!mbtiDone) {
-    snprintf(b, sizeof(b), "%u/%d", (unsigned)(mbtiIdx + 1), MBTI_N);
-    cnDrawRight(126, 3, b, 0x9AA3B2, false);
-
-    // 进度条
-    int pw2 = (PW - 20) * mbtiIdx / MBTI_N;
-    M5.Lcd.fillRect(10, 28, PW - 20, 3, 0x1A2430);
-    if (pw2 > 0) M5.Lcd.fillRect(10, 28, pw2, 3, 0xFD20);
-
-    cnDrawCenterAt(PW / 2, 38, "更像哪一个?", 0x9AA3B2, false);
-
-    for (int i = 0; i < 2; ++i) {
-      int y = 58 + i * 76;
-      M5.Lcd.fillRoundRect(7, y, 121, 68, 8, 0x101018);
-      M5.Lcd.drawRoundRect(7, y, 121, 68, 8, 0x2A2A32);
-      M5.Lcd.fillRoundRect(13, y + 8, 18, 18, 5, 0x1E2836);
-      cnDraw(17, y + 8, i == 0 ? "A" : "B", 0xFD20, false);
-      cnDrawWrapped(i == 0 ? MBTI_Q[mbtiIdx].a : MBTI_Q[mbtiIdx].b,
-                    13, y + 34, 108, 18, 0xEAF2FF, false);
+static void wifiLoad() {
+  wifiCount = prefs.getUChar("wn", 0);
+  if (wifiCount > WIFI_MAX) wifiCount = WIFI_MAX;
+  for (int i = 0; i < wifiCount; ++i) {
+    char k[8];
+    snprintf(k, sizeof(k), "s%d", i);
+    String s = prefs.getString(k, "");
+    snprintf(k, sizeof(k), "p%d", i);
+    String p = prefs.getString(k, "");
+    strncpy(wifiList[i].ssid, s.c_str(), sizeof(wifiList[i].ssid) - 1);
+    wifiList[i].ssid[sizeof(wifiList[i].ssid) - 1] = 0;
+    strncpy(wifiList[i].pass, p.c_str(), sizeof(wifiList[i].pass) - 1);
+    wifiList[i].pass[sizeof(wifiList[i].pass) - 1] = 0;
+  }
+  // 迁移旧的单条配置
+  if (wifiCount == 0) {
+    String s = prefs.getString("ssid", "");
+    String p = prefs.getString("wp", "");
+    if (s.length()) {
+      strncpy(wifiList[0].ssid, s.c_str(), sizeof(wifiList[0].ssid) - 1);
+      strncpy(wifiList[0].pass, p.c_str(), sizeof(wifiList[0].pass) - 1);
+      wifiCount = 1;
+      wifiSaveAll();
     }
-    cnDrawCenterAt(PW / 2, 212, "A 选上   B 选下", 0x6A7280, false);
-    cnDrawCenterAt(PW / 2, 228, "长按B 退出", 0x4A5260, false);
+  }
+}
+
+// 新增/更新：最新的放最前，超过 5 个淘汰最旧的
+static void wifiAdd(const char* ssid, const char* pass) {
+  if (!ssid || !ssid[0]) return;
+  if (!pass) pass = "";
+  int found = -1;
+  for (int i = 0; i < wifiCount; ++i)
+    if (strcmp(wifiList[i].ssid, ssid) == 0) { found = i; break; }
+  if (found > 0) {
+    WifiCred t = wifiList[found];
+    for (int j = found; j > 0; --j) wifiList[j] = wifiList[j - 1];
+    wifiList[0] = t;
+  } else if (found < 0) {
+    int top = (wifiCount < WIFI_MAX) ? wifiCount : WIFI_MAX - 1;
+    for (int j = top; j > 0; --j) wifiList[j] = wifiList[j - 1];
+    memset(&wifiList[0], 0, sizeof(WifiCred));
+    strncpy(wifiList[0].ssid, ssid, sizeof(wifiList[0].ssid) - 1);
+    if (wifiCount < WIFI_MAX) ++wifiCount;
+  }
+  strncpy(wifiList[0].pass, pass, sizeof(wifiList[0].pass) - 1);
+  wifiList[0].pass[sizeof(wifiList[0].pass) - 1] = 0;
+  wifiSaveAll();
+}
+
+// 扫描并连接已知网络中信号最好的
+static void wifiBeginBest() {
+  int best = -1;
+  int bestRssi = -1000;
+  int n = WiFi.scanNetworks();
+  for (int i = 0; i < n; ++i) {
+    String s = WiFi.SSID(i);
+    for (int j = 0; j < wifiCount; ++j) {
+      if (s == wifiList[j].ssid && WiFi.RSSI(i) > bestRssi) {
+        bestRssi = WiFi.RSSI(i);
+        best = j;
+      }
+    }
+  }
+  WiFi.scanDelete();
+  if (best < 0) best = 0;
+  WiFi.begin(wifiList[best].ssid, wifiList[best].pass);
+  Serial.printf("[dice] wifi try %s rssi=%d\n", wifiList[best].ssid, bestRssi);
+}
+static bool receivingStations = false;
+static File stationFile;
+
+static WebServer* portalServer = nullptr;
+static DNSServer* portalDns = nullptr;
+static bool portalActive = false;
+static M5Canvas* radioCanvas = nullptr;
+static bool radioCanvasReady = false;
+static char apName[24] = "M5StickS3-Setup";
+static volatile uint8_t radioVuLevel = 0;
+static uint8_t radioVuDisp = 0;
+static uint8_t radioVuPeak = 0;
+static uint32_t volShowUntil = 0;
+
+static const char PORTAL_HTML[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>M5 收音机配网</title>
+<style>body{background:#0b0f14;color:#e8edf5;font-family:-apple-system,sans-serif;margin:0;padding:24px}
+h2{font-size:20px;margin:0 0 6px}p{color:#7a8698;font-size:13px;margin:0 0 18px}
+label{display:block;margin:16px 0 6px;color:#9aa6b8;font-size:14px}
+input{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #2a3648;background:#121a26;color:#fff;font-size:16px}
+button{margin-top:22px;width:100%;padding:14px;border:0;border-radius:10px;background:#ff7a18;color:#111;font-size:17px;font-weight:600}
+small{color:#556070}</style></head><body>
+<h2>M5 收音机配网</h2><p>输入 2.4GHz WiFi 的账号和密码（不支持 5GHz）</p>
+<form method="post" action="/save">
+<label>WiFi 名称 (SSID)</label><input name="ssid" maxlength="32" required>
+<label>密码</label><input name="pass" type="password" maxlength="63">
+<button>保存并重启</button></form>
+<p style="margin-top:16px"><small>保存后设备会自动重启，进「收音机」即可播放</small></p>
+</body></html>)HTML";
+
+static void writeDefaultStations() {
+  File f = SPIFFS.open("/stations.txt", FILE_WRITE);
+  if (!f) return;
+  f.println("Groove Salad|http://ice1.somafm.com/groovesalad-128-mp3");
+  f.println("Drone Zone|http://ice1.somafm.com/dronezone-128-mp3");
+  f.println("Lush|http://ice1.somafm.com/lush-128-mp3");
+  f.println("Deep Space One|http://ice1.somafm.com/deepspaceone-128-mp3");
+  f.println("Indie Pop Rocks|http://ice1.somafm.com/indiepop-128-mp3");
+  f.close();
+}
+
+static void loadStations() {
+  stationCount = 0;
+  if (!SPIFFS.exists("/stations.txt")) writeDefaultStations();
+  File f = SPIFFS.open("/stations.txt", FILE_READ);
+  if (!f) return;
+  while (f.available() && stationCount < ST_MAX) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (line.length() < 8 || line[0] == '#') continue;
+    int p = line.indexOf('|');
+    if (p <= 0) continue;
+    String n = line.substring(0, p);
+    String u = line.substring(p + 1);
+    n.trim();
+    u.trim();
+    if (!u.startsWith("http")) continue;
+    strncpy(stations[stationCount].name, n.c_str(), sizeof(stations[0].name) - 1);
+    stations[stationCount].name[sizeof(stations[0].name) - 1] = 0;
+    strncpy(stations[stationCount].url, u.c_str(), sizeof(stations[0].url) - 1);
+    stations[stationCount].url[sizeof(stations[0].url) - 1] = 0;
+    stationCount++;
+  }
+  f.close();
+  if (stationIdx >= stationCount) stationIdx = 0;
+}
+
+static void radioInfo(Audio::msg_t m) {
+  if (m.e == Audio::evt_streamtitle && m.s) {
+    strncpy(radioTitle, m.s, sizeof(radioTitle) - 1);
+    radioTitle[sizeof(radioTitle) - 1] = 0;
     return;
   }
+  if (m.e == Audio::evt_vu && m.vec1.size() >= 2) {
+    uint8_t l = (uint8_t)m.vec1[0];
+    uint8_t r = (uint8_t)m.vec1[1];
+    radioVuLevel = (l > r) ? l : r;
+    return;
+  }
+}
 
-  const MbtiT* t = nullptr;
-  for (int i = 0; i < 16; ++i)
-    if (strcmp(MBTI_T[i].code, mbtiCode) == 0) t = &MBTI_T[i];
+static const char* radioStateText() {
+  switch (radioState) {
+    case 0: return "未配置 WiFi";
+    case 1: return "连接 WiFi…";
+    case 2: return "缓冲中…";
+    case 3: return "播放中";
+    case 4: return "已暂停";
+    default: return "连接失败";
+  }
+}
 
-  M5.Lcd.fillRoundRect(8, 32, PW - 16, 54, 10, 0x101018);
-  M5.Lcd.drawRoundRect(8, 32, PW - 16, 54, 10, 0x2A2A32);
-  cnDrawCenterAt(PW / 2, 36, mbtiCode, 0xFD20, true);
-  if (t) cnDrawCenterAt(PW / 2, 64, t->name, 0xEAF2FF, false);
+static void radioDrawPortalTo(lgfx::v1::LovyanGFX* g) {
+  g->setRotation(0);
+  g->fillScreen(0x000000);
+  g->fillGradientRect(0, 0, PW, 22, 0x2945, 0x0000,
+                          lgfx::v1::fill_style_t::vertical_linear);
+  g->drawFastHLine(0, 21, PW, 0xFD20);
+  cnDraw(8, 3, "配网模式", 0xFFFFFF, false);
 
+  cnDrawCenterAt(PW / 2, 38, "手机连接热点", 0x9AA3B2, false);
+  cnDrawCenterAt(PW / 2, 62, apName, 0xFD20, false);
+  cnDrawCenterAt(PW / 2, 96, "浏览器打开", 0x9AA3B2, false);
+  pxCenter(118, "192.168.4.1", 0x8FD7FF, 2);
+  cnDrawCenterAt(PW / 2, 156, "输入 WiFi 账号密码", 0xEAF2FF, false);
+  cnDrawCenterAt(PW / 2, 176, "保存后自动重启", 0x7A8698, false);
+  cnDrawCenterAt(PW / 2, 210, "长按B 取消", 0x556070, false);
+}
+
+static void drawPortal() {
+  lgfx::v1::LovyanGFX* g = &M5.Lcd;
+  if (radioCanvasReady) { g = (lgfx::v1::LovyanGFX*)radioCanvas; drawGfx = g; }
+  radioDrawPortalTo(g);
+  if (radioCanvasReady) { radioCanvas->pushSprite(0, 0); drawGfx = &M5.Lcd; }
+}
+
+static void drawRadio() {
+  lgfx::v1::LovyanGFX* g = &M5.Lcd;
+  if (radioCanvasReady) { g = (lgfx::v1::LovyanGFX*)radioCanvas; drawGfx = g; }
+  radioDrawTo(g);
+  if (radioCanvasReady) { radioCanvas->pushSprite(0, 0); drawGfx = &M5.Lcd; }
+}
+
+static void radioPortalStart() {
+  if (portalActive) return;
+  uint64_t chip = ESP.getEfuseMac();
+  snprintf(apName, sizeof(apName), "M5Stick3-%04X", (unsigned)(chip & 0xFFFF));
+
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(apName);
+
+  portalDns = new DNSServer();
+  if (portalDns) portalDns->start(53, "*", WiFi.softAPIP());
+
+  portalServer = new WebServer(80);
+  if (portalServer) {
+    portalServer->on("/", []() {
+      portalServer->send_P(200, "text/html", PORTAL_HTML);
+    });
+    portalServer->on("/save", HTTP_POST, []() {
+      String ssid = portalServer->arg("ssid");
+      String pass = portalServer->arg("pass");
+      if (ssid.length() == 0) {
+        portalServer->send(400, "text/plain", "SSID empty");
+        return;
+      }
+      wifiAdd(ssid.c_str(), pass.c_str());
+      portalServer->send_P(200, "text/html",
+                           "<meta charset='utf-8'><body style='background:#0b0f14;color:#e8edf5;"
+                           "font-family:-apple-system;padding:32px'><h2>已保存，重启中…</h2></body>");
+      delay(900);
+      ESP.restart();
+    });
+    portalServer->onNotFound([]() {
+      portalServer->send_P(200, "text/html", PORTAL_HTML);
+    });
+    portalServer->begin();
+  }
+  portalActive = true;
+  drawPortal();
+  Serial.printf("[dice] portal ap=%s\n", apName);
+}
+
+static void radioPortalStop() {
+  if (!portalActive) return;
+  if (portalServer) {
+    portalServer->stop();
+    delete portalServer;
+    portalServer = nullptr;
+  }
+  if (portalDns) {
+    portalDns->stop();
+    delete portalDns;
+    portalDns = nullptr;
+  }
+  WiFi.softAPdisconnect(true);
+  portalActive = false;
+}
+
+static void radioPortalTick() {
+  if (!portalActive) return;
+  if (portalDns) portalDns->processNextRequest();
+  if (portalServer) portalServer->handleClient();
+}
+
+static void radioDrawTo(lgfx::v1::LovyanGFX* g) {
+  g->setRotation(0);
+  g->fillScreen(0x000000);
+  g->fillGradientRect(0, 0, PW, 22, 0x2945, 0x0000,
+                      lgfx::v1::fill_style_t::vertical_linear);
+  g->drawFastHLine(0, 21, PW, 0xFD20);
+  cnDraw(8, 3, "收音机", 0xFFFFFF, false);
+
+  // WiFi 信号
+  int rssi = WiFi.RSSI();
+  int bars = (WiFi.status() != WL_CONNECTED) ? 0
+           : (rssi > -55 ? 4 : (rssi > -65 ? 3 : (rssi > -75 ? 2 : 1)));
   for (int i = 0; i < 4; ++i) {
-    int y = 96 + i * 16;
-    cnDraw(8, y, MBTI_POLE[i][0], 0x8FD7FF, false);
-    cnDrawRight(126, y, MBTI_POLE[i][1], 0x8FD7FF, false);
-    M5.Lcd.fillRect(24, y + 5, 87, 5, 0x1A2430);
-    int w = 87 * mbtiCnt[i] / 4;
-    if (w > 0) M5.Lcd.fillRect(24, y + 5, w, 5, 0xFD20);
+    int h = 4 + i * 3;
+    uint16_t c = (i < bars) ? 0x39E75F : 0x1F2A36;
+    g->fillRect(88 + i * 5, 18 - h, 3, h, c);
   }
 
-  if (t) cnDrawWrapped(t->desc, 10, 166, 115, 18, 0xC8D2E0, false);
-
-  cnDrawCenterAt(PW / 2, 208, "A 重新测", 0x9AA3B2, false);
-  cnDrawCenterAt(PW / 2, 226, "长按B 返回", 0x4A5260, false);
-}
-
-static void mbtiAnswer(uint8_t side) {
-  if (mbtiDone) { mbtiReset(); sfxClick(); drawMbti(); return; }
-  if (mbtiIdx >= MBTI_N) return;
-  if (side == 0) mbtiCnt[MBTI_Q[mbtiIdx].axis]++;
-  mbtiIdx++;
-  sfxClick();
-  if (mbtiIdx >= MBTI_N) {
-    for (int i = 0; i < 4; ++i)
-      mbtiCode[i] = (mbtiCnt[i] >= 2) ? MBTI_POLE[i][0][0] : MBTI_POLE[i][1][0];
-    mbtiCode[4] = 0;
-    mbtiDone = true;
-    saveState();
-    if (soundOn) M5.Speaker.tone(1568, 80);
-    Serial.printf("[dice] mbti result=%s\n", mbtiCode);
-  } else {
-    Serial.printf("[dice] mbti q=%d\n", mbtiIdx);
+  // 电池
+  g->drawRoundRect(110, 5, 17, 10, 3, 0x8A96A8);
+  g->fillRect(127, 8, 2, 4, 0x8A96A8);
+  g->fillRect(112, 7, 13, 6, 0x101820);
+  if (battery >= 0) {
+    int w = battery * 13 / 100;
+    if (w < 1) w = 1;
+    uint16_t c = (battery <= 20) ? 0xFF5A5A : (battery <= 50 ? 0xFDCB60 : 0x39E75F);
+    g->fillRect(112, 7, w, 6, c);
   }
-  drawMbti();
-}
 
-static void mbtiEnter() {
-  app = APP_MBTI;
-  if (mbtiDone) { mbtiReset(); }
-  else if (mbtiIdx >= MBTI_N) { mbtiReset(); }
-  drawMbti();
-}
-
-/* ═════════════ GroveNFC 读写 ═════════════ */
-#define NFC_ADDR 0x28
-
-static bool nfcReady = false;
-static bool nfcHasCard = false;
-static uint8_t nfcUid[7];
-static uint8_t nfcUidLen = 0;
-static char nfcText[48] = "";
-static char nfcMsg[40] = "";
-static uint16_t nfcMsgColor = 0x6A7280;
-
-static bool nfcW(uint8_t reg, uint8_t v) {
-  return M5.Ex_I2C.writeRegister8((uint8_t)NFC_ADDR, (uint8_t)((reg << 1) & 0x7E), v, 100000);
-}
-
-static bool nfcR(uint8_t reg, uint8_t* v) {
-  *v = M5.Ex_I2C.readRegister8((uint8_t)NFC_ADDR, (uint8_t)(((reg << 1) & 0x7E) | 0x80), 100000);
-  return true;
-}
-
-static bool nfcProbe() {
-  static bool busUp = false;
-  if (!busUp) {
-    busUp = M5.Ex_I2C.begin();   // StickS3 Grove: SDA=9 SCL=10
+  if (radioState == 0) {
+    cnDrawCenterAt(PW / 2, 56, "未配置 WiFi", 0xFD8040, false);
+    cnDrawCenterAt(PW / 2, 92, "按 A 开始配网", 0xEAF2FF, false);
+    cnDrawCenterAt(PW / 2, 124, "手机连热点", 0x9AA3B2, false);
+    cnDrawCenterAt(PW / 2, 144, apName, 0xFD20, false);
+    cnDrawCenterAt(PW / 2, 172, "浏览器打开 192.168.4.1", 0x7A8698, false);
+    cnDrawCenterAt(PW / 2, 208, "长按B 返回", 0x556070, false);
+    return;
   }
-  if (!busUp) return false;
-  uint8_t v = 0;
-  if (!nfcR(0x37, &v)) return false;
-  return (v != 0x00 && v != 0xFF);
-}
-
-static void nfcInit() {
-  nfcW(0x01, 0x0F); delay(60);
-  nfcW(0x2A, 0x8D);
-  nfcW(0x2B, 0x3E);
-  nfcW(0x2C, 0x1E);
-  nfcW(0x2D, 0x00);
-  nfcW(0x15, 0x40);
-  nfcW(0x11, 0x3D);
-  nfcW(0x14, 0x03);
-}
-
-static bool nfcXfer(const uint8_t* s, uint8_t sl, uint8_t* r, uint8_t* rl, uint16_t to = 50) {
-  nfcW(0x0A, 0x80);
-  for (uint8_t i = 0; i < sl; ++i) nfcW(0x09, s[i]);
-  nfcW(0x01, 0x0C);
-  uint32_t t0 = millis();
-  uint8_t irq = 0;
-  while (millis() - t0 < to) {
-    if (!nfcR(0x04, &irq)) return false;
-    if (irq & 0x30) break;
-    delay(1);
-  }
-  if (!(irq & 0x20)) return false;
-  uint8_t n = 0;
-  if (!nfcR(0x0A, &n)) return false;
-  if (n > *rl) n = *rl;
-  for (uint8_t i = 0; i < n; ++i)
-    if (!nfcR(0x09, &r[i])) return false;
-  *rl = n;
-  return n > 0;
-}
-
-static bool nfcAnticoll(uint8_t sel, uint8_t* out, uint8_t* outLen) {
-  uint8_t f[2] = { sel, 0x20 };
-  uint8_t buf[8];
-  uint8_t bn = sizeof(buf);
-  if (!nfcXfer(f, 2, buf, &bn, 40) || bn < 5) return false;
-  *outLen = bn;
-  memcpy(out, buf, bn);
-  return true;
-}
-
-static bool nfcReadCard() {
-  if (!nfcReady) return false;
-  nfcInit();
-  uint8_t atqa[2];
-  uint8_t an = sizeof(atqa);
-  uint8_t req = 0x26;
-  if (!nfcXfer(&req, 1, atqa, &an, 30)) {
-    nfcHasCard = false;
-    return false;
-  }
-  uint8_t buf[8];
-  uint8_t bn = 0;
-  if (!nfcAnticoll(0x93, buf, &bn)) {
-    nfcHasCard = false;
-    return false;
-  }
-  if (buf[0] == 0x88) {          // 7 字节 UID 级联
-    uint8_t b2[8];
-    uint8_t b2n = 0;
-    if (!nfcAnticoll(0x95, b2, &b2n) || b2n < 5) {
-      nfcHasCard = false;
-      return false;
-    }
-    nfcUid[0] = buf[1];
-    nfcUid[1] = buf[2];
-    nfcUid[2] = buf[3];
-    nfcUid[3] = b2[0];
-    nfcUid[4] = b2[1];
-    nfcUid[5] = b2[2];
-    nfcUid[6] = b2[3];
-    nfcUidLen = 7;
-  } else {
-    memcpy(nfcUid, buf, 4);
-    nfcUidLen = 4;
-  }
-  nfcHasCard = true;
-  return true;
-}
-
-// 读 NTAG 第 4 页起的 NDEF 文本（一条短消息）
-static bool nfcReadText() {
-  nfcText[0] = 0;
-  if (!nfcHasCard || nfcUidLen != 7) return false;
-  uint8_t f[2] = { 0x30, 0x04 };
-  uint8_t d[16];
-  uint8_t dn = sizeof(d);
-  if (!nfcXfer(f, 2, d, &dn, 60) || dn < 8) return false;
-  int p = 0;
-  while (p < dn && d[p] != 0x03 && d[p] != 0x00) ++p;
-  if (p >= dn || d[p] != 0x03) return false;
-  int len = d[p + 1];
-  int rp = p + 2;
-  if (len > 0 && rp + 2 < dn && (d[rp] & 0x07) != 0) {
-    int status = d[rp + 3];
-    int lang = status & 0x3F;
-    int tp = rp + 4 + lang;
-    int tl = d[rp + 2] - 1 - lang;
-    if (tl > 0 && tp + tl <= dn && tl < (int)sizeof(nfcText)) {
-      memcpy(nfcText, d + tp, tl);
-      nfcText[tl] = 0;
-      return true;
-    }
-  }
-  return false;
-}
-
-static bool nfcWriteText() {
-  if (!nfcHasCard || nfcUidLen != 7) return false;
-  const char* txt = "M5StickS3";
-  int tl = strlen(txt);
-  uint8_t msg[32];
-  int n = 0;
-  msg[n++] = 0xD1;                 // MB/ME + TNF well-known
-  msg[n++] = 0x01;                 // type length
-  msg[n++] = (uint8_t)(tl + 3);    // payload length
-  msg[n++] = 'T';                  // text record
-  msg[n++] = 0x02;                 // UTF-8 + lang len 2
-  msg[n++] = 'e';
-  msg[n++] = 'n';
-  memcpy(msg + n, txt, tl);
-  n += tl;
-
-  uint8_t page[24];
-  int pn = 0;
-  page[pn++] = 0x03;
-  page[pn++] = (uint8_t)n;
-  memcpy(page + pn, msg, n);
-  pn += n;
-  page[pn++] = 0xFE;
-  while (pn % 4) page[pn++] = 0x00;
-
-  for (int i = 0; i < pn; i += 4) {
-    uint8_t dummy[4];
-    uint8_t dl = sizeof(dummy);
-    uint8_t f[6] = { 0xA2, (uint8_t)(4 + i / 4), page[i], page[i + 1], page[i + 2], page[i + 3] };
-    if (!nfcXfer(f, 6, dummy, &dl, 60)) return false;
-  }
-  return true;
-}
-
-static void drawNfc() {
-  M5.Lcd.setRotation(0);
-  M5.Lcd.fillScreen(0x000000);
-  M5.Lcd.fillGradientRect(0, 0, PW, 26, 0x2945, 0x000000,
-                          lgfx::v1::fill_style_t::vertical_linear);
-  M5.Lcd.drawFastHLine(0, 25, PW, 0xFD20);
-  cnDraw(8, 3, "NFC 读写", 0xFFFFFF, true);
-  M5.Lcd.fillCircle(122, 12, 4, nfcReady ? 0x39E75F : 0xFD8040);
-
-  if (!nfcReady) {
-    M5.Lcd.drawCircle(PW / 2, 74, 24, 0x3A4A60);
-    M5.Lcd.drawCircle(PW / 2, 74, 30, 0x243244);
-    cnDrawCenterAt(PW / 2, 66, "NFC", 0x5A6A80, true);
-    cnDrawCenterAt(PW / 2, 116, "未检测到模块", 0xFD8040, false);
-    cnDrawCenterAt(PW / 2, 140, "接 Grove 口", 0x9AA3B2, false);
-    cnDrawCenterAt(PW / 2, 158, "(PORT.A  SDA9 SCL10)", 0x556070, false);
-    cnDrawCenterAt(PW / 2, 200, "A 重新检测", 0xEAF2FF, false);
-    cnDrawCenterAt(PW / 2, 224, "长按B 返回", 0x4A5260, false);
+  if (stationCount == 0) {
+    cnDrawCenterAt(PW / 2, 90, "没有电台", 0xFD8040, false);
+    cnDrawCenterAt(PW / 2, 116, "上传 stations.txt", 0x9AA3B2, false);
     return;
   }
 
-  // 卡片图标
-  M5.Lcd.drawRoundRect(18, 34, 99, 52, 8, 0x2A3648);
-  M5.Lcd.fillRoundRect(18, 34, 99, 14, 8, 0x1A2430);
-  M5.Lcd.fillCircle(26, 41, 3, 0xFD20);
+  const Station& st = stations[stationIdx];
 
-  if (nfcHasCard) {
+  // 台名（最多两行）
+  cnDrawWrapped(st.name, 8, 32, 119, 17, 0xEAF2FF, false);
+
+  // 状态
+  uint16_t sc = (radioState == 3) ? 0x39E75F
+              : (radioState == 5 || radioState == 0) ? 0xFD8040
+              : 0xFDCB60;
+  g->fillCircle(12, 92, 4, sc);
+  cnDraw(24, 84, radioStateText(), sc, false);
+  char idxb[16];
+  snprintf(idxb, sizeof(idxb), "%u/%u", (unsigned)(stationIdx + 1), (unsigned)stationCount);
+  cnDrawRight(126, 84, idxb, 0x556070, false);
+
+  // 码率 / 编码 / 采样率
+  if (radioState == 3 || radioState == 4) {
     char b[40];
-    b[0] = 0;
-    for (int i = 0; i < nfcUidLen; ++i) {
-      char t[4];
-      snprintf(t, sizeof(t), "%02X%s", nfcUid[i], (i + 1 < nfcUidLen) ? " " : "");
-      strncat(b, t, sizeof(b) - strlen(b) - 1);
+    snprintf(b, sizeof(b), "%uK %s %.1fK",
+             (unsigned)(radio ? radio->getBitRate() / 1000 : 0),
+             radio ? radio->getCodecname() : "",
+             radio ? radio->getSampleRate() / 1000.0f : 0.0f);
+    pxText(8, 106, b, 0x7A8698, 1);
+  } else if (radioState == 5 && radioErr[0]) {
+    cnDraw(8, 106, radioErr, 0x7A8698, false);
+  }
+
+  // ICY 标题（超长跑马灯）
+  if (radioTitle[0]) {
+    int tw = cnTextWidth(radioTitle, false);
+    int off = 0;
+    if (tw > 119) off = (millis() / 60) % (tw + 24);
+    cnDraw(8 - off, 122, radioTitle, 0x8FD7FF, false);
+  }
+
+  // VU 阶梯表
+  int lit = (int)radioVuDisp * 15 / 255;
+  int pk = (int)radioVuPeak * 15 / 255;
+  for (int i = 0; i < 15; ++i) {
+    uint16_t c = (i > 11) ? 0xEF2E46 : (i > 8 ? 0xFCB045 : 0x2CD67D);
+    bool on = (radioState == 3 || radioState == 4) && i < lit;
+    g->fillRect(9 + i * 8, 166, 5, 22, on ? c : 0x131A24);
+    if (on && i == pk && pk > 0) g->fillRect(9 + i * 8, 162, 5, 2, c);
+  }
+  g->drawFastHLine(8, 189, 119, 0x1C273E);
+
+  // 缓冲进度
+  if (radioState == 2) {
+    g->fillRect(8, 194, 119, 3, 0x1A2430);
+    int x = (millis() / 5) % 107;
+    g->fillRect(8 + x, 194, 12, 3, 0xFDCB60);
+  }
+
+  // 音量
+  cnDraw(8, 200, "音量", 0x7A8698, false);
+  g->fillRect(40, 206, 86, 6, 0x1A2430);
+  int vw = 86 * volumePct / 100;
+  if (vw > 0) g->fillRect(40, 206, vw, 6, 0xFD20);
+
+  cnDraw(8, 218, "A 播放  B 换台", 0x9AA3B2, false);
+
+  // 音量浮层
+  if (millis() < volShowUntil) {
+    g->fillRoundRect(28, 90, 80, 54, 10, 0x0E141C);
+    g->drawRoundRect(28, 90, 80, 54, 10, 0xFD20);
+    char vb[8];
+    snprintf(vb, sizeof(vb), "%d%%", volumePct);
+    pxCenter(100, vb, 0xFD20, 3);
+    cnDrawCenterAt(PW / 2, 126, "音量", 0x9AA3B2, false);
+  }
+}
+
+static void radioStartAudio() {
+  if (radio) { radio->stopSong(); delete radio; radio = nullptr; }
+  M5.Speaker.end();
+  // Speaker.end() 会关掉 AW8737 功放（M5PM1 0x11 bit3），音频库不会自己开
+  M5.In_I2C.bitOn(0x6E, 0x11, 0b00001000, 100000);
+  radio = new Audio();
+  if (!radio) { radioState = 5; snprintf(radioErr, sizeof(radioErr), "内存不足"); return; }
+  radio->audio_info_callback = radioInfo;
+  radio->setPinout(17, 15, 14, 18);   // BCLK, LRCK, DOUT=G14, MCLK=G18
+  radio->setVolume((uint8_t)(volumePct * 21 / 100));
+  radioAudioOn = true;
+}
+
+static void radioConnect() {
+  if (!radio || stationCount == 0) return;
+  radioState = 2;
+  radioErr[0] = 0;
+  radioTitle[0] = 0;
+  drawRadio();
+  bool ok = radio->connecttohost(stations[stationIdx].url);
+  radioState = ok ? 3 : 5;
+  if (!ok) snprintf(radioErr, sizeof(radioErr), "连不上电台");
+  drawRadio();
+}
+
+static void radioEnter(bool autoPlay) {
+  app = APP_RADIO;
+  if (!radioCanvasReady) {
+    if (!radioCanvas) radioCanvas = new M5Canvas(&M5.Lcd);
+    if (radioCanvas) {
+      radioCanvas->setColorDepth(16);
+      radioCanvas->setPsram(true);
+      if (radioCanvas->createSprite(PW, PH)) radioCanvasReady = true;
     }
-    cnDrawCenterAt(PW / 2, 56, b, 0xEAF2FF, false);
-    cnDrawCenterAt(PW / 2, 74, nfcUidLen == 7 ? "NTAG / 7字节" : "Mifare / 4字节", 0x7A8698, false);
-    if (nfcText[0]) {
-      M5.Lcd.fillRoundRect(8, 92, PW - 16, 44, 6, 0x101018);
-      M5.Lcd.drawRoundRect(8, 92, PW - 16, 44, 6, 0x243244);
-      cnDrawWrapped(nfcText, 14, 98, 107, 17, 0x8FE0A0, false);
-    } else {
-      cnDrawCenterAt(PW / 2, 110, "无文本记录", 0x556070, false);
-    }
-  } else {
-    cnDrawCenterAt(PW / 2, 56, "未检测到卡片", 0x7A8698, false);
-    cnDrawCenterAt(PW / 2, 74, "贴到感应区", 0x556070, false);
   }
+  loadStations();
+  stationIdx = prefs.getUChar("rch", 0);
+  if (stationIdx >= stationCount) stationIdx = 0;
+  wifiLoad();
+  Serial.printf("[dice] radio enter stations=%d wifi=%d n=%d\n", stationCount,
+                WiFi.status() == WL_CONNECTED ? 1 : 0, wifiCount);
 
-  cnDrawCenterAt(PW / 2, 148, nfcMsg, nfcMsgColor, false);
-
-  cnDrawCenterAt(PW / 2, 178, "A 读卡", 0xEAF2FF, false);
-  cnDrawCenterAt(PW / 2, 196, "长按A 写入文本", 0x9AA3B2, false);
-  cnDrawCenterAt(PW / 2, 214, "长按B 返回", 0x4A5260, false);
-}
-
-static void nfcEnter() {
-  app = APP_NFC;
-  nfcReady = nfcProbe();
-  nfcHasCard = false;
-  nfcText[0] = 0;
-  snprintf(nfcMsg, sizeof(nfcMsg), "%s", nfcReady ? "模块就绪" : "无模块");
-  nfcMsgColor = nfcReady ? 0x39E75F : 0xFD8040;
-  drawNfc();
-  Serial.printf("[dice] nfc probe=%d\n", nfcReady ? 1 : 0);
-}
-
-/* ═════════════ 语音输入棒（USB 麦 + HID 键盘） ═════════════ */
-static USBAudioCard usbMic(16000, UAC_BPS_16, UAC_SPK_NONE, UAC_MIC_MONO);
-static USBHIDKeyboard usbKb;
-
-static const size_t MIC_CHUNK = 1600;       // 0.1s @16kHz
-static const size_t MIC_MAX = 16000 * 8;    // 8s
-static int16_t* micBuf = nullptr;
-static volatile size_t micDone = 0;
-static volatile bool micActive = false;
-static bool voiceRec = false;
-static uint32_t voiceWarmUntil = 0;
-static uint32_t voiceStartMs = 0;
-static size_t voicePushed = 0;
-static uint32_t voiceLastDraw = 0;
-static char voiceText[96] = "";
-static uint32_t voiceTextAt = 0;
-static uint32_t hostSeenMs = 0;
-static bool voiceWaiting = false;
-static uint8_t wave[48];
-static uint8_t waveIdx = 0;
-static uint8_t voiceLevel = 0;
-static bool usbMicOn = false;
-static bool usbHidOn = false;
-
-static void micReleaseCb(void*, void*, size_t len) {
-  if (!micActive) return;
-  size_t done = micDone + len;
-  micDone = done;
-  if (done + MIC_CHUNK <= MIC_MAX)
-    M5.Mic.record(micBuf + done, MIC_CHUNK, 16000);
-}
-
-static void voiceExit() {
-  micActive = false;
-  voiceRec = false;
-  if (M5.Mic.isRunning()) M5.Mic.end();
-}
-
-static void drawMicIcon(int x, int y, uint16_t c) {
-  M5.Lcd.fillRoundRect(x + 4, y, 8, 13, 4, c);
-  M5.Lcd.drawCircle(x + 8, y + 10, 7, c);
-  M5.Lcd.fillRect(x + 7, y + 17, 2, 4, c);
-  M5.Lcd.fillRect(x + 3, y + 21, 10, 2, c);
-}
-
-static void updateWave() {
-  if (!micBuf || micDone < 400) return;
-  size_t from = micDone - 400;
-  float rms = 0;
-  int cnt = 0;
-  for (size_t i = from; i < micDone; i += 8, ++cnt) rms += abs(micBuf[i]);
-  rms = cnt ? rms / cnt : 0;
-  int h = (int)(rms / 18.0f);
-  if (h > 28) h = 28;
-  voiceLevel = (uint8_t)h;
-  wave[waveIdx] = (uint8_t)h;
-  waveIdx = (waveIdx + 1) % 48;
-}
-
-static void drawMicApp() {
-  M5.Lcd.setRotation(0);
-  M5.Lcd.fillScreen(0x000000);
-  M5.Lcd.fillGradientRect(0, 0, PW, 26, 0x2945, 0x000000,
-                          lgfx::v1::fill_style_t::vertical_linear);
-  M5.Lcd.drawFastHLine(0, 25, PW, 0xFD20);
-  cnDraw(8, 3, "语音输入棒", 0xFFFFFF, true);
-  bool hostOn = hostSeenMs && (millis() - hostSeenMs < 5000);
-  M5.Lcd.fillCircle(122, 12, 4, hostOn ? 0x39E75F : 0xFD8040);
-
-  // 麦克风圆钮
-  int cx = PW / 2, cy = 62, R = 26;
-  uint16_t ring = voiceRec ? 0xFF4040 : (voiceWaiting ? 0xFDCB60 : 0xFD20);
-  M5.Lcd.fillCircle(cx, cy, R + 5, 0x0B1118);
-  M5.Lcd.drawCircle(cx, cy, R + 3, 0x1C2836);
-  if (voiceRec) {
-    int pr = R + 8 + (int)(3.0f * sinf(millis() / 120.0f));
-    M5.Lcd.drawCircle(cx, cy, pr, 0x5A2020);
-  }
-  M5.Lcd.fillCircle(cx, cy, R, 0x101820);
-  M5.Lcd.drawCircle(cx, cy, R, ring);
-  drawMicIcon(cx - 6, cy - 11, ring);
-
-  char b[28];
-  uint16_t sc = 0xE8EDF5;
-  if (voiceRec) {
-    snprintf(b, sizeof(b), "录音 %.1fs", (millis() - voiceStartMs) / 1000.0f);
-    sc = 0xFF7070;
-  } else if (millis() < voiceWarmUntil) {
-    snprintf(b, sizeof(b), "麦克风预热");
-    sc = 0xB8C2D4;
-  } else if (voiceWaiting) {
-    snprintf(b, sizeof(b), "转写中…");
-    sc = 0xFDCB60;
-  } else if (voiceText[0] && millis() - voiceTextAt < 8000) {
-    snprintf(b, sizeof(b), "识别完成");
-    sc = 0x39E75F;
-  } else {
-    snprintf(b, sizeof(b), "按住A说话");
-  }
-  cnDrawCenterAt(PW / 2, 96, b, sc, false);
-
-  // 电平条
-  M5.Lcd.drawRect(20, 112, 95, 8, 0x2A2A32);
-  if (voiceRec) {
-    int lvl = voiceLevel;
-    if (lvl > 28) lvl = 28;
-    M5.Lcd.fillRect(22, 114, lvl * 3, 4, 0xFD20);
-  }
-
-  // USB 状态
-  cnDrawCenterAt(PW / 2, 128,
-                 usbMicOn ? "USB 麦克风已就绪" : "USB 麦克风未就绪",
-                 usbMicOn ? 0x39E75F : 0xFD8040, false);
-
-  // 识别卡片
-  M5.Lcd.fillRoundRect(8, 146, PW - 16, 50, 6, 0x101018);
-  M5.Lcd.drawRoundRect(8, 146, PW - 16, 50, 6, 0x2A2A32);
-  cnDraw(14, 149, "识别", 0x7A8698, false);
-  if (voiceText[0]) {
-    cnDrawWrapped(voiceText, 14, 166, 107, 16, 0xEAF2FF, false);
-  } else {
-    cnDraw(14, 166, voiceWaiting ? "转写中…" : "等待说话…", 0x556070, false);
-  }
-
-  cnDrawCenterAt(PW / 2, 204, "按住A 说话", 0xD8D8D8, false);
-  cnDrawCenterAt(PW / 2, 220, usbHidOn ? "B 键粘贴 (Cmd+V)" : "B 键复制粘贴",
-                 usbHidOn ? 0x9AA3B2 : 0x556070, false);
-}
-
-static void voiceEnter() {
-  app = APP_MIC;
-  if (!M5.Mic.isRunning()) {
-    M5.Mic.setBufferReleaseCallback(nullptr, micReleaseCb);
-    M5.Mic.begin();
-  }
-  voiceWarmUntil = millis() + 900;
-  voiceRec = false;
-  voiceWaiting = false;
-  voiceText[0] = 0;
-  drawMicApp();
-  Serial.printf("[dice] mic usb=%d hid=%d\n", usbMicOn ? 1 : 0, usbHidOn ? 1 : 0);
-}
-
-static void voiceStart() {
-  if (voiceRec || millis() < voiceWarmUntil) return;
-  if (!micBuf) {
-    micBuf = (int16_t*)heap_caps_malloc(MIC_MAX * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!micBuf) micBuf = (int16_t*)malloc(MIC_MAX * 2);
-    if (!micBuf) return;
-  }
-  micDone = 0;
-  micActive = true;
-  bool ok = M5.Mic.record(micBuf, MIC_CHUNK, 16000);
-  if (ok) ok = M5.Mic.record(micBuf + MIC_CHUNK, MIC_CHUNK, 16000);
-  if (!ok) { micActive = false; return; }
-  voiceRec = true;
-  voiceWaiting = false;
-  voiceText[0] = 0;
-  voicePushed = 0;
-  memset(wave, 0, sizeof(wave));
-  waveIdx = 0;
-  voiceStartMs = millis();
-  voiceLastDraw = 0;
-  if (soundOn) M5.Speaker.tone(1200, 30);
-  drawMicApp();
-}
-
-static void voiceStop() {
-  if (!voiceRec) return;
-  micActive = false;
-  voiceRec = false;
-  size_t n = micDone;
-  voiceWaiting = true;
-  if (soundOn) M5.Speaker.tone(800, 40);
-  if (n > 1600) {
-    Serial.printf("[voice] audio %u %u\n", (unsigned)n, 16000);
-    Serial.write((const uint8_t*)micBuf, n * 2);
-    Serial.flush();
-  }
-  drawMicApp();
-}
-
-static void voiceSelfTest() {
-  if (!M5.Mic.isRunning()) {
-    M5.Mic.setBufferReleaseCallback(nullptr, micReleaseCb);
-    M5.Mic.begin();
-    delay(900);
-  }
-  static int16_t tmp[8000];
-  if (!M5.Mic.record(tmp, 8000, 16000)) {
-    Serial.println("[voice] selftest samples=0");
+  if (wifiCount == 0) {
+    radioState = 0;
+    drawRadio();
+    Serial.println("[dice] radio nowifi");
     return;
   }
-  uint32_t t0 = millis();
-  while (M5.Mic.isRecording() && millis() - t0 < 1500) delay(10);
-  bool done = !M5.Mic.isRecording();
-  uint32_t rms = 0;
-  for (int i = 0; i < 8000; i += 8) rms += abs(tmp[i]);
-  rms /= 1000;
-  if (M5.Mic.isRunning()) M5.Mic.end();
-  Serial.printf("[voice] selftest samples=%d rms=%u\n", done ? 8000 : 0, (unsigned)rms);
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  if (WiFi.status() != WL_CONNECTED) {
+    radioState = 1;
+    radioWifiStarted = true;
+    radioWifiAt = millis();
+    drawRadio();
+    wifiBeginBest();
+  } else {
+    radioState = 2;
+    if (!radioAudioOn) radioStartAudio();
+    if (autoPlay) radioConnect();
+  }
+  drawRadio();
 }
 
-// HID 键盘：Cmd+V 粘贴
-static void hidPaste() {
-  if (!usbHidOn) { Serial.println("[dice] hid off"); return; }
-  usbKb.press(KEY_LEFT_GUI);
-  delay(12);
-  usbKb.press('v');
-  delay(18);
-  usbKb.releaseAll();
-  if (soundOn) M5.Speaker.tone(1800, 25);
-  Serial.println("[dice] hid paste");
+static void radioExit() {
+  radioPortalStop();
+  if (radio) {
+    radio->stopSong();
+    delete radio;
+    radio = nullptr;
+  }
+  radioAudioOn = false;
+  radioState = 0;
+  if (radioCanvasReady) { radioCanvas->deleteSprite(); radioCanvasReady = false; }
+  M5.Speaker.begin();
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
 }
 
+static void radioVolumeUp() {
+  volumePct = (volumePct >= 100) ? 20 : volumePct + 20;
+  if (volumePct < 20) volumePct = 20;
+  applyVolume();
+  if (radio) radio->setVolume((uint8_t)(volumePct * 21 / 100));
+  saveState();
+  volShowUntil = millis() + 1500;
+  drawRadio();
+  Serial.printf("[dice] radio vol=%d\n", volumePct);
+}
+
+static void radioToggle() {
+  if (!radio || radioState == 5) { radioConnect(); return; }
+  if (radioState == 3) {
+    radio->pauseResume();
+    radioState = 4;
+  } else if (radioState == 4) {
+    radio->pauseResume();
+    radioState = 3;
+  }
+  drawRadio();
+}
+
+static void radioNext() {
+  if (stationCount == 0) return;
+  stationIdx = (stationIdx + 1) % stationCount;
+  prefs.putUChar("rch", stationIdx);
+  if (!radio) radioStartAudio();
+  radioConnect();
+}
+
+static void radioTick() {
+  if (app != APP_RADIO) return;
+  if (portalActive) { radioPortalTick(); return; }
+
+  if (radioState == 0) return;
+
+  if (WiFi.status() != WL_CONNECTED) {
+    if (radioState == 3 || radioState == 4) { radioState = 1; }
+    if (millis() - radioWifiAt > 12000) {   // 连不上就重新扫描已知网络
+      radioWifiAt = millis();
+      wifiBeginBest();
+    }
+  } else if (radioState == 1) {
+    radioState = 2;
+    if (!radioAudioOn) radioStartAudio();
+    radioConnect();
+  }
+
+  if (radio) radio->loop();
+
+  // VU 平滑 + 峰值衰减
+  if (radioState == 3) {
+    int target = radioVuLevel;
+    radioVuDisp = (uint8_t)(radioVuDisp + (target - radioVuDisp) / 3);
+    if (radioVuDisp > radioVuPeak) radioVuPeak = radioVuDisp;
+    else if (radioVuPeak > 3) radioVuPeak -= 3;
+    else radioVuPeak = 0;
+  } else if (radioState != 4) {
+    radioVuDisp = 0;
+    radioVuPeak = 0;
+  }
+
+  uint32_t interval = 1000;
+  if (radioState == 3) interval = 100;
+  if (radioState == 2 || millis() < volShowUntil) interval = 120;
+  if (cnTextWidth(radioTitle, false) > 119) interval = 100;
+  if (millis() - radioDrawAt > interval) {
+    radioDrawAt = millis();
+    drawRadio();
+  }
+}
 
 static void drawApp() {
   if (settingsOpen) { drawSettings(); return; }
@@ -1693,27 +1792,13 @@ static void drawApp() {
     case APP_MENU:  drawMenu(); break;
     case APP_DICE:  drawAll(); break;
     case APP_TOOLS: drawTools(); break;
-    case APP_MBTI: drawMbti(); break;
-    case APP_NFC:  drawNfc(); break;
-    case APP_MIC:  drawMicApp(); break;
+    case APP_RADIO: drawRadio(); break;
   }
 }
 
 static void enterApp(uint8_t idx) {
-  App target = (App)MENU_APPS[idx % 5];
-  if (target == APP_DICE) {
-    app = APP_DICE;
-    drawAll();
-  } else if (target == APP_TOOLS) {
-    app = APP_TOOLS;
-    toolEnter();
-  } else if (target == APP_MBTI) {
-    mbtiEnter();
-  } else if (target == APP_NFC) {
-    nfcEnter();
-  } else {
-    voiceEnter();
-  }
+  if (idx >= MENU_N) idx = 0;
+  MENU_APPS[idx].enter();
   Serial.printf("[dice] app=%d\n", (int)app);
 }
 
@@ -2151,10 +2236,10 @@ static void clearStats() {
 
 static void printState() {
   Serial.printf("[dice] state mode=%d players=%d cur=%d vol=%d snd=%d vc=%d page=%d "
-                "hist=%d app=%d menu=%d tool=%d bpm=%d sw=%lu sk=%d mbti=%s sips=[",
+                "hist=%d app=%d menu=%d tool=%d bpm=%d sw=%lu sk=%d sips=[",
                 (int)mode, playerCount, curPlayer, volumePct, soundOn ? 1 : 0,
                 voiceOn ? 1 : 0, boardPage, histCount, (int)app, menuSel,
-                (int)tool, bpm, (unsigned long)swElapsed(), (int)settingsKind, mbtiCode);
+                (int)tool, bpm, (unsigned long)swElapsed(), (int)settingsKind);
   for (int i = 0; i < playerCount; ++i)
     Serial.printf("%d%s", sips[i], i + 1 < playerCount ? "," : "");
   Serial.println("]");
@@ -2165,7 +2250,7 @@ static void handleSerial() {
 
   // 主机下行指令（行协议）：[time]/[host]/[ack]/[text]
   if (Serial.peek() == '[') {
-    char line[104];
+    char line[200];
     int n = 0;
     uint32_t t0 = millis();
     while (millis() - t0 < 300 && n < (int)sizeof(line) - 1) {
@@ -2175,12 +2260,61 @@ static void handleSerial() {
       if (ch != '\r') line[n++] = (char)ch;
     }
     line[n] = 0;
+    if (receivingStations) {
+      if (strcmp(line, "[end]") == 0) {
+        stationFile.close();
+        receivingStations = false;
+        loadStations();
+        Serial.printf("[dice] stations %d\n", stationCount);
+      } else {
+        stationFile.println(line);
+      }
+      return;
+    }
+    if (strncmp(line, "[stations]", 10) == 0) {
+      stationFile = SPIFFS.open("/stations.txt", FILE_WRITE);
+      receivingStations = true;
+      Serial.println("[dice] stations begin");
+      return;
+    }
+    if (strncmp(line, "[wifi]", 6) == 0) {
+      const char* t = line + 6;
+      while (*t == ' ') ++t;
+      const char* bar = strchr(t, '|');
+      if (!bar) { Serial.println("[dice] wifi err"); return; }
+      char ssid[40] = "";
+      char pass[64] = "";
+      int sl = (int)(bar - t);
+      if (sl > 39) sl = 39;
+      memcpy(ssid, t, sl);
+      ssid[sl] = 0;
+      strncpy(pass, bar + 1, sizeof(pass) - 1);
+      wifiAdd(ssid, pass);
+      Serial.printf("[dice] wifi saved n=%d\n", wifiCount);
+      return;
+    }
     if (strncmp(line, "[time]", 6) == 0) {
-      int hh = 0, mm = 0;
-      if (sscanf(line + 6, " %d:%d", &hh, &mm) == 2 && hh >= 0 && hh < 24 && mm >= 0 && mm < 60) {
+      int Y = 0, Mo = 0, D = 0, hh = 0, mm = 0, ss = 0;
+      bool ok = false;
+      if (sscanf(line + 6, " %d-%d-%d %d:%d:%d", &Y, &Mo, &D, &hh, &mm, &ss) == 6
+          && hh >= 0 && hh < 24 && mm >= 0 && mm < 60) {
         clockBaseMin = hh * 60 + mm;
         clockBaseMs = millis();
+        ok = clockSetRtc(Y, Mo, D, hh, mm, ss) || true;
+      } else if (sscanf(line + 6, " %d:%d", &hh, &mm) == 2
+                 && hh >= 0 && hh < 24 && mm >= 0 && mm < 60) {
+        clockBaseMin = hh * 60 + mm;
+        clockBaseMs = millis();
+        m5::rtc_datetime_t dt;
+        if (M5.Rtc.isEnabled() && M5.Rtc.getDateTime(&dt) && dt.date.year >= 2024)
+          clockSetRtc(dt.date.year, dt.date.month, dt.date.date, hh, mm, 0);
+        else
+          clockSetRtc(2026, 1, 1, hh, mm, 0);
+        ok = true;
+      }
+      if (ok) {
         clockSyncedByHost = true;
+        prefs.putUShort("clk", (uint16_t)clockBaseMin);
         if (app == APP_MENU && !settingsOpen) drawMenu();
         Serial.printf("[dice] time=%02d:%02d\n", hh, mm);
       } else {
@@ -2188,49 +2322,26 @@ static void handleSerial() {
       }
       return;
     }
-    if (strncmp(line, "[host]", 6) == 0 || strncmp(line, "[ack]", 5) == 0) {
-      hostSeenMs = millis();
-      if (strncmp(line, "[ack]", 5) == 0) voiceWaiting = true;
-      if (app == APP_MIC) drawMicApp();
-      if (strncmp(line, "[host]", 6) == 0) Serial.println("[voice] hello");
-      return;
-    }
-    if (strncmp(line, "[text]", 6) == 0) {
-      const char* t = line + 6;
-      while (*t == ' ') ++t;
-      strncpy(voiceText, t, sizeof(voiceText) - 1);
-      voiceText[sizeof(voiceText) - 1] = 0;
-      voiceTextAt = millis();
-      voiceWaiting = false;
-      hostSeenMs = millis();
-      if (app == APP_MIC) drawMicApp();
-      Serial.println("[voice] text ok");
-    }
-    return;
   }
 
   int c = Serial.read();
   if (c == 'C') { receiveCards(); return; }
 
   if (c == 'I') {
-    Serial.printf("[dice] boot ok v4.0 board=%d players=%d cur=%d vol=%d snd=%d vc=%d\n",
+    Serial.printf("[dice] boot ok v4.2 board=%d players=%d cur=%d vol=%d snd=%d vc=%d\n",
                   (int)M5.getBoard(), playerCount, curPlayer, volumePct,
                   soundOn ? 1 : 0, voiceOn ? 1 : 0);
-    Serial.printf("[dice] spiffs=%d cards=%d/%d\n", fsOk ? 1 : 0, nTruth, nDare);
+    Serial.printf("[dice] spiffs=%d cards=%d/%d rtc=%d\n", fsOk ? 1 : 0, nTruth, nDare, clockRtcOk ? 1 : 0);
     return;
   }
-  if (c == 'Y') { mbtiReset(); mbtiEnter(); Serial.println("[dice] mbti start"); return; }
-  if (c == 'y') { mbtiAnswer(0); return; }
-  if (c == 'x') { mbtiAnswer(1); return; }
-  if (c == 'N') { nfcEnter(); return; }
-  if (c == 'M') { voiceEnter(); return; }
-  if (c == 'h') { hidPaste(); return; }
+  if (c == 'R') { radioEnter(false); return; }
+  if (c == 'P') { radioPortalStart(); return; }
   if (c == 'Z') { Serial.println("[dice] reboot"); delay(60); ESP.restart(); }
   if (c == 'D') {
     Serial.println("[dice] download mode");
     delay(120);
-    REG_WRITE(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
-    esp_restart();
+    // S3 必须把 USB PHY 切回 USB-Serial-JTAG，ROM 才会出现下载口
+    usb_persist_restart(RESTART_BOOTLOADER);
   }
 
   if (c == 'r' && app == APP_DICE && mode != M_BOARD && !rolling && !settingsOpen) {
@@ -2241,7 +2352,7 @@ static void handleSerial() {
       app = settingsReturn;
       drawApp();
     } else if (app == APP_MENU) {
-      menuSel = (menuSel + 1) % 5;
+      menuSel = (menuSel + 1) % MENU_N;
       drawMenu();
       Serial.printf("[dice] menu=%d\n", menuSel);
     } else if (app == APP_DICE) {
@@ -2250,20 +2361,10 @@ static void handleSerial() {
       tool = (Tool)((tool + 1) % T_COUNT);
       toolEnter();
       Serial.printf("[dice] tool=%d\n", (int)tool);
-    } else if (app == APP_MBTI) {
-      mbtiAnswer(1);
-    } else if (app == APP_NFC) {
-      nfcHasCard = false;
-      nfcText[0] = 0;
-      snprintf(nfcMsg, sizeof(nfcMsg), "已清除");
-      nfcMsgColor = 0x7A8698;
-      drawNfc();
-    } else if (app == APP_MIC) {
-      hidPaste();
     } else {
       App prev = app;
       app = APP_MENU;
-      menuSel = menuPos(prev);
+      menuSel = menuIndexOf(prev);
       drawMenu();
       Serial.println("[dice] app=0");
     }
@@ -2310,7 +2411,7 @@ static void handleSerial() {
     drawMenu();
     Serial.println("[dice] app=0");
   } else if (c == 'n' && !rolling && app == APP_MENU) {
-    menuSel = (menuSel + 1) % 5;
+    menuSel = (menuSel + 1) % MENU_N;
     drawMenu();
     Serial.printf("[dice] menu=%d\n", menuSel);
   } else if (c == 'e' && !rolling && app == APP_MENU) {
@@ -2370,32 +2471,7 @@ static void handleSerial() {
     Serial.printf("[dice] page=%d\n", boardPage);
   } else if (c == 'j' && !rolling) {
     shakeSelfTest();
-  } else if (c == 'V') {
-    voiceSelfTest();
-  } else if (c == 'a' && !rolling) {
-    // 调试：录 1.5s 并发送 WAV(PCM)
-    if (!M5.Mic.isRunning()) {
-      M5.Mic.setBufferReleaseCallback(nullptr, micReleaseCb);
-      M5.Mic.begin();
-      delay(900);
-    }
-    if (!micBuf) {
-      micBuf = (int16_t*)heap_caps_malloc(MIC_MAX * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-      if (!micBuf) micBuf = (int16_t*)malloc(MIC_MAX * 2);
-    }
-    if (micBuf && M5.Mic.record(micBuf, MIC_CHUNK, 16000)
-        && M5.Mic.record(micBuf + MIC_CHUNK, MIC_CHUNK, 16000)) {
-      micActive = true;
-      micDone = 0;
-      uint32_t t0 = millis();
-      while (millis() - t0 < 1500) delay(10);
-      micActive = false;
-      size_t n = micDone;
-      Serial.printf("[voice] audio %u 16000\n", (unsigned)n);
-      Serial.write((const uint8_t*)micBuf, n * 2);
-      Serial.flush();
-    }
-  } else if (c == 'i') {
+  } else if (c == 'i') {  } else if (c == 'i') {
     float ax, ay, az, gx, gy, gz;
     M5.Imu.getAccel(&ax, &ay, &az);
     M5.Imu.getGyro(&gx, &gy, &gz);
@@ -2495,9 +2571,6 @@ void setup() {
   Serial.begin(115200);
   USB.productName("M5 Voice Stick");
   USB.manufacturerName("M5Stack");
-  usbMicOn = usbMic.begin();
-  usbKb.begin();
-  usbHidOn = true;
   USB.begin();
   Serial.setRxBufferSize(2048);
   Serial.begin(115200);
@@ -2512,7 +2585,7 @@ void setup() {
   loadState();
   applyVolume();
 
-  Serial.printf("[dice] boot ok v4.0 board=%d players=%d cur=%d vol=%d snd=%d vc=%d\n",
+  Serial.printf("[dice] boot ok v4.2 board=%d players=%d cur=%d vol=%d snd=%d vc=%d\n",
                 (int)M5.getBoard(), playerCount, curPlayer, volumePct,
                 soundOn ? 1 : 0, voiceOn ? 1 : 0);
 
@@ -2526,13 +2599,7 @@ void setup() {
 
   battery = M5.Power.getBatteryLevel();
 
-  {
-    const char* bt = __TIME__;   // "HH:MM:SS"
-    clockH = (bt[0] - '0') * 10 + (bt[1] - '0');
-    clockM = (bt[3] - '0') * 10 + (bt[4] - '0');
-    clockBaseMin = clockH * 60 + clockM;
-    clockBaseMs = millis();
-  }
+  clockInit();
   app = APP_MENU;
   menuSel = 0;
   drawMenu();
@@ -2544,7 +2611,7 @@ void loop() {
   handleSerial();
 
   static App prevApp = APP_MENU;
-  if (prevApp == APP_MIC && app != APP_MIC) voiceExit();
+  if (prevApp == APP_RADIO && app != APP_RADIO) radioExit();
   prevApp = app;
 
   static uint32_t lastBeat = 0;
@@ -2586,7 +2653,7 @@ void loop() {
       } else {
         App prev = app;
         app = APP_MENU;
-        menuSel = menuPos(prev);
+        menuSel = menuIndexOf(prev);
         drawMenu();
       }
     }
@@ -2597,7 +2664,7 @@ void loop() {
           sfxClick();
           drawSettings();
         } else if (app == APP_MENU) {
-          menuSel = (menuSel + 1) % 5;
+          menuSel = (menuSel + 1) % MENU_N;
           sfxClick();
           drawMenu();
         } else if (app == APP_DICE) {
@@ -2606,20 +2673,12 @@ void loop() {
           tool = (Tool)((tool + 1) % T_COUNT);
           sfxClick();
           toolEnter();
-        } else if (app == APP_MBTI) {
-          mbtiAnswer(1);
-        } else if (app == APP_NFC) {
-          nfcHasCard = false;
-          nfcText[0] = 0;
-          snprintf(nfcMsg, sizeof(nfcMsg), "已清除");
-          nfcMsgColor = 0x7A8698;
-          drawNfc();
-        } else if (app == APP_MIC) {
-          hidPaste();
+        } else if (app == APP_RADIO) {
+          radioNext();
         } else {
           App prev = app;
           app = APP_MENU;
-          menuSel = menuPos(prev);
+          menuSel = menuIndexOf(prev);
           drawMenu();
         }
       }
@@ -2633,21 +2692,7 @@ void loop() {
     return;
   }
 
-  // 语音棒：电平 + 推流到 USB 麦克风
-  if (!rolling && app == APP_MIC && voiceRec) {
-    updateWave();
-    if (usbMicOn && micDone > voicePushed) {
-      size_t n = micDone - voicePushed;
-      if (n > 1600) n = 1600;
-      usbMic.write(micBuf + voicePushed, (uint16_t)(n * 2));
-      voicePushed += n;
-    }
-    if (millis() - voiceLastDraw > 80) {
-      voiceLastDraw = millis();
-      drawMicApp();
-    }
-    if (millis() - voiceStartMs > 7900) voiceStop();
-  }
+  radioTick();
 
   // 工具运行态刷新
   if (!rolling && app == APP_TOOLS) {
@@ -2741,45 +2786,14 @@ void loop() {
           tapTempo();
         }
       }
-    } else if (app == APP_MBTI) {
-      if (M5.BtnA.wasPressed()) mbtiAnswer(0);
-    } else if (app == APP_NFC) {
+    } else if (app == APP_RADIO) {
       if (M5.BtnA.pressedFor(700) && !aLongUsed) {
         aLongUsed = true;
-        if (!nfcReady) {
-          nfcReady = nfcProbe();
-          snprintf(nfcMsg, sizeof(nfcMsg), nfcReady ? "模块就绪" : "无模块");
-          nfcMsgColor = nfcReady ? 0x39E75F : 0xFD8040;
-        } else if (nfcReadCard()) {
-          nfcReadText();
-          bool w = nfcWriteText();
-          snprintf(nfcMsg, sizeof(nfcMsg), w ? "写入成功" : "写入失败");
-          nfcMsgColor = w ? 0x39E75F : 0xFD8040;
-        } else {
-          snprintf(nfcMsg, sizeof(nfcMsg), "没有卡片");
-          nfcMsgColor = 0xFD8040;
-        }
-        sfxClick();
-        drawNfc();
+        radioVolumeUp();
       } else if (M5.BtnA.wasReleased() && !aLongUsed) {
-        if (!nfcReady) {
-          nfcReady = nfcProbe();
-          snprintf(nfcMsg, sizeof(nfcMsg), nfcReady ? "模块就绪" : "无模块");
-          nfcMsgColor = nfcReady ? 0x39E75F : 0xFD8040;
-        } else if (nfcReadCard()) {
-          nfcReadText();
-          snprintf(nfcMsg, sizeof(nfcMsg), nfcText[0] ? "已读卡片" : "已读 UID");
-          nfcMsgColor = 0x39E75F;
-        } else {
-          snprintf(nfcMsg, sizeof(nfcMsg), "没有卡片");
-          nfcMsgColor = 0xFD8040;
-        }
-        sfxClick();
-        drawNfc();
+        if (radioState == 0) radioPortalStart();
+        else radioToggle();
       }
-    } else if (app == APP_MIC) {
-      if (M5.BtnA.wasPressed()) voiceStart();
-      if (M5.BtnA.wasReleased()) voiceStop();
     }
   }
 
